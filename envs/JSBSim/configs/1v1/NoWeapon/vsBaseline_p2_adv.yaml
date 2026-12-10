@@ -1,0 +1,85 @@
+# task config
+task: singlecombat_adv
+reward_version: v2.1
+use_energy_obs: true
+symmetric_reset: true
+curriculum_mode: 3stage
+log_reward_channels: true
+
+# simulation config
+sim_freq: 60
+agent_interaction_steps: 12
+
+# termination config
+max_steps: 1000
+altitude_limit: 2500.0
+acceleration_limit_x: 10.0
+acceleration_limit_y: 10.0
+acceleration_limit_z: 10.0
+
+# aircraft config
+use_baseline: true
+baseline_type: pursue
+aircraft_configs:
+  A0100:
+    color: Red
+    model: f16
+    init_state:
+      ic_long_gc_deg: 120.0
+      ic_lat_geod_deg: 60.0
+      ic_h_sl_ft: 20000
+      ic_psi_true_deg: 0.0
+      ic_u_fps: 800.0
+  B0100:
+    color: Blue
+    model: f16
+    init_state:
+      ic_long_gc_deg: 120.0
+      ic_lat_geod_deg: 60.05
+      ic_h_sl_ft: 20000
+      ic_psi_true_deg: 180.0
+      ic_u_fps: 800.0
+
+battle_field_center: [120.0, 60.0, 0.0]
+
+# v2.1 reward & A+B gate calibration
+crash_penalty: -40.0
+win_reward: 40.0
+w_ramp: 0.05
+ta_gate_max_deg: 150.0
+ta_gate_full_deg: 60.0
+w_cone_hold: 0.05
+w_cone_pbrs: 0.01
+pbrs_gamma: 0.99
+w_energy: 0.005
+energy_scale_m: 2000.0
+
+deck_mode: kinetic
+deck_base_altitude_m: 2850.0
+alpha: 0.05
+speed_thresh_mps: 110.0
+ceil_altitude_m: 9000.0
+
+advantage_eps: 395.8411268394256
+# stage C symmetric lateral offset (breaks the collinear side_flag singularity)
+stage_c_lateral_offset_m: 150.0
+
+# training hyperparameters (aligned with Day 1/3/4 validated schedule)
+training:
+  n_rollout_threads: 4
+  n_eval_rollout_threads: 4
+  buffer_size: 2000
+  num_env_steps: 200000
+  ppo_epoch: 3
+  num_mini_batch: 8
+  use_clipped_value_loss: true
+  clip_param: 0.2
+  entropy_coef: 0.005
+  per_sample_entropy: true
+  lr: 0.0001
+  final_lr: 0.00005
+  eval_interval: 4
+  eval_pairs: 16
+  rollback_cooldown_steps: 160000
+  rollback_min_score: 5.0
+  rollback_limit: 1

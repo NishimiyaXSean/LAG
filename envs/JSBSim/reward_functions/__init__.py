@@ -5,3 +5,5 @@ from .relative_altitude_reward import RelativeAltitudeReward
 from .heading_reward import HeadingReward
 from .missile_posture_reward import MissilePostureReward
 from .shoot_penalty_reward import ShootPenaltyReward
+from .flight_envelope_reward import FlightEnvelopeReward
+from .combat_adv_reward import CombatAdvReward

@@ -219,6 +219,10 @@ def worker(remote: Connection, parent_remote: Connection, env_fn_wrappers):
                 remote.send(CloudpickleWrapper((envs[0].observation_space, envs[0].action_space)))
             elif cmd == 'get_num_agents':
                 remote.send(CloudpickleWrapper((getattr(envs[0], "num_agents", 1))))
+            elif cmd == 'call':
+                method_name, local_indices, call_args, call_kwargs = data
+                remote.send([getattr(envs[i], method_name)(*call_args, **call_kwargs)
+                             for i in local_indices])
             else:
                 raise NotImplementedError
     except KeyboardInterrupt:
@@ -297,6 +301,31 @@ class SubprocVecEnv(VecEnv):
             remote.send(('close', None))
         for p in self.ps:
             p.join()
+
+    def env_method(self, method_name, *method_args, indices=None, **method_kwargs):
+        """Invoke a method on the wrapped envs and collect the return values.
+
+        Minimal implementation of the stable-baselines3 VecEnv API so callers can
+        push per-env configuration (curriculum progress, fixed eval resets).
+        """
+        self._assert_not_closed()
+        if self.waiting:
+            raise RuntimeError("env_method() called while a step is pending")
+        indices = list(range(self.num_envs)) if indices is None else [int(i) for i in indices]
+        per_remote = {}
+        for idx in indices:
+            remote_id, local_id = divmod(idx, self.in_series)
+            per_remote.setdefault(remote_id, []).append(local_id)
+        for remote_id, local_ids in per_remote.items():
+            self.remotes[remote_id].send(
+                ('call', (method_name, local_ids, method_args, method_kwargs))
+            )
+        results = {}
+        for remote_id, local_ids in per_remote.items():
+            values = self.remotes[remote_id].recv()
+            for local_id, value in zip(local_ids, values):
+                results[remote_id * self.in_series + local_id] = value
+        return [results[idx] for idx in indices]
 
     def _assert_not_closed(self):
         assert not self.closed, "Trying to operate on a SubprocVecEnv after calling close()"
@@ -408,6 +437,10 @@ def shareworker(remote: Connection, parent_remote: Connection, env_fn_wrappers):
                 remote.send(CloudpickleWrapper((envs[0].observation_space, envs[0].share_observation_space, envs[0].action_space)))
             elif cmd == 'get_num_agents':
                 remote.send(CloudpickleWrapper((getattr(envs[0], "num_agents", 1))))
+            elif cmd == 'call':
+                method_name, local_indices, call_args, call_kwargs = data
+                remote.send([getattr(envs[i], method_name)(*call_args, **call_kwargs)
+                             for i in local_indices])
             else:
                 raise NotImplementedError
     except KeyboardInterrupt:
