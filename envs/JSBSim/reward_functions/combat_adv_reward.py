@@ -1,4 +1,4 @@
-"""v2.1 Seven-Channel Air Combat Maneuvering & Envelope Reward."""
+"""v2.2 Nine-Channel Air Combat Maneuvering & Envelope Reward."""
 import math
 from typing import Dict
 
@@ -10,20 +10,22 @@ from .reward_function_base import BaseRewardFunction
 
 class CombatAdvReward(BaseRewardFunction):
     """
-    Seven-channel v2.1 reward:
-      1. ep_r_event     : terminal self-crash (-40.0) / opponent-crash (+40.0)
-      2. ep_r_ramp      : soft TA-gated (150-180 deg zero-grad) linear AO ramp (0.05)
-      3. ep_r_cone_hold : tail-tracking cone hold bonus (0.05)
-      4. ep_r_cone_pbrs : potential-based cone shaping (0.01 * (gamma * Phi' - Phi))
-      5. ep_r_energy    : positive-only specific energy advantage (0.005 * max(0, tanh(dEs/2000)))
-      6. ep_r_deck      : kinetic hard-deck penalty (-0.15)
-      7. ep_r_speed     : EMA calibrated airspeed stall gate (-0.05)
-      8. ep_r_ceil      : high-altitude ceiling penalty (-0.05)
+    Nine-channel v2.2 reward:
+      1. ep_r_event     : terminal self-crash (-40.0) / opponent-crash (+40.0), once per episode
+      2. ep_r_ramp      : soft TA-gated (150-180 deg zero-grad) linear AO ramp (0.06)
+      3. ep_r_align     : TA-independent nose-on-target guidance (0.02 * cos(AO) * dist_weight)
+      4. ep_r_cone_hold : tail-tracking cone hold bonus (0.05)
+      5. ep_r_cone_pbrs : potential-based cone shaping (0.01 * (gamma * Phi' - Phi))
+      6. ep_r_energy    : positive-only specific energy advantage (0.005 * max(0, tanh(dEs/2000)))
+      7. ep_r_deck      : kinetic hard-deck penalty (-0.15)
+      8. ep_r_speed     : EMA calibrated airspeed stall gate (-0.15)
+      9. ep_r_ceil      : high-altitude ceiling penalty (-0.12)
     """
 
     channels = (
         "ep_r_event",
         "ep_r_ramp",
+        "ep_r_align",
         "ep_r_cone_hold",
         "ep_r_cone_pbrs",
         "ep_r_energy",
@@ -37,7 +39,8 @@ class CombatAdvReward(BaseRewardFunction):
         self.crash_penalty = float(getattr(config, "crash_penalty", -40.0))
         self.win_reward = float(getattr(config, "win_reward", 40.0))
 
-        self.w_ramp = float(getattr(config, "w_ramp", 0.05))
+        self.w_ramp = float(getattr(config, "w_ramp", 0.06))
+        self.w_align = float(getattr(config, "w_align", 0.02))
         self.ta_gate_max_deg = float(getattr(config, "ta_gate_max_deg", 150.0))
         self.ta_gate_full_deg = float(getattr(config, "ta_gate_full_deg", 60.0))
 
@@ -53,6 +56,11 @@ class CombatAdvReward(BaseRewardFunction):
         self.alpha = float(getattr(config, "alpha", 0.05))
         self.speed_thresh_mps = float(getattr(config, "speed_thresh_mps", 110.0))
         self.ceil_altitude_m = float(getattr(config, "ceil_altitude_m", 9000.0))
+        # Envelope weights, aligned with the hard-deck magnitude so that bleeding
+        # airspeed to zero is no longer cheaper than busting the deck.
+        self.w_deck = float(getattr(config, "w_deck", 0.15))
+        self.w_speed = float(getattr(config, "w_speed", 0.15))
+        self.w_ceil = float(getattr(config, "w_ceil", 0.12))
 
         center = getattr(config, "battle_field_center", [120.0, 60.0, 0.0])
         self.ref_lon = float(center[0])
@@ -63,6 +71,7 @@ class CombatAdvReward(BaseRewardFunction):
         self.prev_phi: Dict[str, float] = {}
         self.totals: Dict[str, Dict[str, float]] = {}
         self.last_geom: Dict[str, Dict[str, float]] = {}
+        self._event_awarded: Dict[str, bool] = {}
 
     def _opponent_id(self, env, agent_id: str) -> str:
         for uid in env.agents.keys():
@@ -119,6 +128,7 @@ class CombatAdvReward(BaseRewardFunction):
         self.prev_phi = {}
         self.totals = {}
         self.last_geom = {}
+        self._event_awarded = {}
         for uid, sim in env.agents.items():
             vc_mps = float(sim.get_property_value(c.velocities_vc_fps)) * 0.3048
             self.ema_vc[uid] = vc_mps
@@ -126,6 +136,7 @@ class CombatAdvReward(BaseRewardFunction):
             self.last_geom[uid] = geom
             self.prev_phi[uid] = self._cone_potential(geom)
             self.totals[uid] = dict.fromkeys(self.channels, 0.0)
+            self._event_awarded[uid] = False
 
     def get_reward(self, task, env, agent_id):
         sim = env.agents[agent_id]
@@ -146,47 +157,57 @@ class CombatAdvReward(BaseRewardFunction):
         geom = self._compute_agent_geom(env, agent_id)
         self.last_geom[agent_id] = geom
 
-        # 1. Terminal event reward (-40 self crash / +40 opponent crash)
+        # 1. Terminal event (-40 self crash / +40 opponent crash), at most once per episode
         ego_crashed = bool(sim.is_crash or sim.is_shotdown or float(altitude) < float(getattr(task, "altitude_limit", 2500.0)))
         opp_alt = float(opp_sim.get_property_value(c.position_h_sl_m))
         opp_crashed = bool(opp_sim.is_crash or opp_sim.is_shotdown or opp_alt < float(getattr(task, "altitude_limit", 2500.0)))
 
-        if ego_crashed:
+        if self._event_awarded.get(agent_id, False):
+            r_event = 0.0
+        elif ego_crashed:
             r_event = self.crash_penalty
         elif opp_crashed:
             r_event = self.win_reward
         else:
             r_event = 0.0
+        if r_event != 0.0:
+            self._event_awarded[agent_id] = True
+
+        dist_weight = math.exp(-max(0.0, geom["distance_m"] - 1000.0) / 3000.0)
 
         # 2. Soft TA-gated linear AO ramp (zero-gradient deadzone in [150, 180] deg)
         ta_gate = self._ta_gate(geom["ta_deg"])
         ao_ramp = max(0.0, min(1.0, 1.0 - geom["ao_deg"] / 180.0))
-        dist_weight = math.exp(-max(0.0, geom["distance_m"] - 1000.0) / 3000.0)
         r_ramp = self.w_ramp * ta_gate * ao_ramp * dist_weight
 
-        # 3 & 4. Cone hold (0.05) + potential-based shaping (0.01)
+        # 3. Nose-on-target guidance, deliberately NOT gated by TA: keeps a usable
+        # gradient in the head-on / long-range phase where ta_gate is identically zero.
+        r_align = self.w_align * max(0.0, math.cos(math.radians(geom["ao_deg"]))) * dist_weight
+
+        # 4 & 5. Cone hold (0.05) + potential-based shaping (0.01)
         phi_curr = self._cone_potential(geom)
         phi_prev = self.prev_phi[agent_id]
         self.prev_phi[agent_id] = phi_curr
         r_cone_hold = self.w_cone_hold if geom["in_tail_cone"] > 0.5 else 0.0
         r_cone_pbrs = self.w_cone_pbrs * (self.pbrs_gamma * phi_curr - phi_prev)
 
-        # 5. Positive-only specific energy advantage (0.005)
+        # 6. Positive-only specific energy advantage (0.005)
         r_energy = self.w_energy * max(0.0, math.tanh(geom["delta_es_m"] / self.energy_scale_m))
 
-        # 6, 7, 8. Flight envelope gates (deck, EMA speed, ceiling)
+        # 7, 8, 9. Flight envelope gates (deck, EMA speed, ceiling)
         if self.deck_mode == "kinetic":
             deck_floor = kinetic_deck(geom["ego_speed_mps"], climb_rate, self.deck_base_altitude)
             margin = deck_floor - float(altitude)
         else:
             margin = self.deck_base_altitude - (float(altitude) + 3.0 * climb_rate)
-        r_deck = -0.15 * sigmoid(margin / 250.0)
-        r_speed = -0.05 * sigmoid((self.speed_thresh_mps - smooth_speed) / 10.0)
-        r_ceil = -0.05 * sigmoid((float(altitude) - self.ceil_altitude_m) / 300.0)
+        r_deck = -self.w_deck * sigmoid(margin / 250.0)
+        r_speed = -self.w_speed * sigmoid((self.speed_thresh_mps - smooth_speed) / 10.0)
+        r_ceil = -self.w_ceil * sigmoid((float(altitude) - self.ceil_altitude_m) / 300.0)
 
         step_terms = (
             r_event,
             r_ramp,
+            r_align,
             r_cone_hold,
             r_cone_pbrs,
             r_energy,

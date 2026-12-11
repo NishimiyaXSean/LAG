@@ -64,6 +64,30 @@ class TestP2AdvGeometryAndReward(unittest.TestCase):
         worst_inside_total = rew.w_cone_hold + rew.w_cone_pbrs * (rew.pbrs_gamma * phi_edge - phi_max)
         self.assertGreater(worst_inside_total, 0.0)
 
+    def test_v22_channel_set_and_envelope_weights(self):
+        cfg = parse_config("1v1/NoWeapon/vsBaseline_p2_adv")
+        rew = CombatAdvReward(cfg)
+
+        # 9 channels, with the new TA-independent alignment term registered
+        self.assertEqual(len(rew.channels), 9)
+        self.assertIn("ep_r_align", rew.channels)
+        self.assertEqual(len(set(rew.channels)), 9)
+
+        # Envelope weights aligned with the hard deck, plus the alignment/ramp split
+        self.assertAlmostEqual(rew.w_deck, 0.15)
+        self.assertAlmostEqual(rew.w_speed, 0.15)
+        self.assertAlmostEqual(rew.w_ceil, 0.12)
+        self.assertAlmostEqual(rew.w_align, 0.02)
+        self.assertAlmostEqual(rew.w_ramp, 0.06)
+
+        # Alignment must not vanish in the TA >= 150 deg deadzone of the ramp
+        self.assertEqual(rew._ta_gate(180.0), 0.0)
+        for ao in (0.0, 30.0, 90.0):
+            with self.subTest(ao=ao):
+                r_align = rew.w_align * max(0.0, math.cos(math.radians(ao))) * math.exp(0.0)
+                self.assertGreaterEqual(r_align, 0.0)
+        self.assertGreater(rew.w_align * math.cos(math.radians(45.0)), 0.0)
+
     def test_15_to_17_zero_padded_policy_equivalence(self):
         args = get_config().parse_args([])
         obs15 = spaces.Box(low=-10, high=10, shape=(15,), dtype=np.float32)

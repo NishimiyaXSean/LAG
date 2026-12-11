@@ -45,7 +45,8 @@ battle_field_center: [120.0, 60.0, 0.0]
 # v2.1 reward & A+B gate calibration
 crash_penalty: -40.0
 win_reward: 40.0
-w_ramp: 0.05
+w_ramp: 0.06
+w_align: 0.02
 ta_gate_max_deg: 150.0
 ta_gate_full_deg: 60.0
 w_cone_hold: 0.05
@@ -59,6 +60,9 @@ deck_base_altitude_m: 2850.0
 alpha: 0.05
 speed_thresh_mps: 110.0
 ceil_altitude_m: 9000.0
+w_deck: 0.15
+w_speed: 0.15
+w_ceil: 0.12
 
 advantage_eps: 395.8411268394256
 # stage C symmetric lateral offset (breaks the collinear side_flag singularity)
@@ -82,4 +86,4 @@ training:
   eval_pairs: 16
   rollback_cooldown_steps: 160000
   rollback_min_score: -30.0
-  rollback_limit: 1
+  rollback_limit: 2

@@ -54,6 +54,7 @@ class AdvCombatRunner(JSBSimRunner):
         self.history: List[float] = []
         self.best = -float("inf")
         self.best_path = self.run_dir / "best.pt"
+        self.last_eval_step = None
 
     def set_rates(self, index: int) -> float:
         args = self.all_args
@@ -70,8 +71,8 @@ class AdvCombatRunner(JSBSimRunner):
         return (
             steps >= int(getattr(args, "rollback_cooldown_steps", 160000))
             and self.best > float(getattr(args, "rollback_min_score", 5.0))
-            and score < 0.7 * self.best
-            and self.rolled_back < int(getattr(args, "rollback_limit", 1))
+            and score < (self.best - float(getattr(args, "rollback_margin", 15.0)))
+            and self.rolled_back < int(getattr(args, "rollback_limit", 2))
         )
 
     def snapshot(self, path: Path, steps: int):
@@ -200,7 +201,10 @@ class AdvCombatRunner(JSBSimRunner):
     def eval(self, total_num_steps: int):
         records = self.run_paired_suite(
             total_num_steps=total_num_steps,
-            stage_pairs={"C": int(getattr(self.all_args, "eval_pairs", 16))},
+            stage_pairs={
+                "B": int(getattr(self.all_args, "eval_pairs", 16)),
+                "C": int(getattr(self.all_args, "eval_pairs", 16)),
+            },
             base_seed=int(getattr(self.all_args, "seed", 1)) + 1000,
         )
         default_r = [r for r in records if r["direction"] == "default"]
@@ -240,6 +244,7 @@ class AdvCombatRunner(JSBSimRunner):
                 "rollbacks": self.rolled_back,
             },
         )
+        self.last_eval_step = total_num_steps
         logging.info(
             "Rolling Eval @ %d | reward=%.2f (diff=%.2f) adv_win=%.3f tail=%.3f crash=%.3f min_cas=%.1f m/s",
             total_num_steps,
@@ -250,6 +255,12 @@ class AdvCombatRunner(JSBSimRunner):
             paired_crash,
             paired_cas,
         )
+
+    def run(self):
+        super().run()
+        if self.use_eval and self.last_eval_step != self.total_num_steps:
+            self.eval(self.total_num_steps)
+            self.save_checkpoint(self.total_num_steps)
 
     def evaluate_gate(self, total_num_steps: int, gate_mode: str = "200k") -> dict:
         """Execute full 192-episode gate suite: 128 B/C episodes (32 B + 32 C pairs) + 64 Stage A episodes (32 A pairs)."""
@@ -268,7 +279,9 @@ class AdvCombatRunner(JSBSimRunner):
         mean_dur_bc_s = float(np.mean([r["episode_steps"] * 0.2 for r in bc]))
         tail_bc = float(np.mean([r["tail_tracking_ratio"] for r in bc]))
         adv_win_bc = float(np.mean([r["advantage_win"] for r in bc]))
-        stall_episodes = int(sum(1 for r in records if r["min_airspeed_mps"] < 100.0))
+        envelope_violations = int(sum(1 for r in records if r["min_airspeed_mps"] < 110.0))
+        deep_stalls = int(sum(1 for r in records if r["min_airspeed_mps"] < 100.0))
+        stall_episodes = envelope_violations
         dir_diff = abs(float(np.mean([r["reward"] for r in bc_def]) - np.mean([r["reward"] for r in bc_swp])))
         max_drawdown = 0.0
         for i in range(1, len(self.history)):
@@ -306,7 +319,9 @@ class AdvCombatRunner(JSBSimRunner):
                 "advantage_win_rate": adv_win_bc,
                 "direction_reward_diff": dir_diff,
                 "max_adjacent_drawdown": max_drawdown,
-                "stall_episodes_lt_100mps": stall_episodes,
+                "stall_episodes": stall_episodes,
+                "envelope_violation_lt_110mps": envelope_violations,
+                "deep_stall_lt_100mps": deep_stalls,
             },
             "metrics_stage_a": {
                 "low_altitude_crash_rate": float(np.mean([r["crash_reason"] == "LowAltitude" for r in stage_a])),
