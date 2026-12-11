@@ -1,4 +1,4 @@
-"""v2.2 Nine-Channel Air Combat Maneuvering & Envelope Reward."""
+"""v2.3 Nine-Channel Air Combat Maneuvering & Envelope Reward."""
 import math
 from typing import Dict
 
@@ -10,13 +10,14 @@ from .reward_function_base import BaseRewardFunction
 
 class CombatAdvReward(BaseRewardFunction):
     """
-    Nine-channel v2.2 reward:
+    Nine-channel v2.3 reward:
       1. ep_r_event     : terminal self-crash (-40.0) / opponent-crash (+40.0), once per episode
-      2. ep_r_ramp      : soft TA-gated (150-180 deg zero-grad) linear AO ramp (0.06)
-      3. ep_r_align     : TA-independent nose-on-target guidance (0.02 * cos(AO) * dist_weight)
-      4. ep_r_cone_hold : tail-tracking cone hold bonus (0.05)
+      2. ep_r_ramp      : soft TA-gated (150-180 deg zero-grad) linear AO ramp (0.12)
+      3. ep_r_align     : TA-independent nose-on-target guidance (0.04 * cos(AO) * dist_weight)
+      4. ep_r_cone_hold : smooth Gaussian hold inside the 300-3000 m tail corridor (0.12)
       5. ep_r_cone_pbrs : potential-based cone shaping (0.01 * (gamma * Phi' - Phi))
-      6. ep_r_energy    : positive-only specific energy advantage (0.005 * max(0, tanh(dEs/2000)))
+      6. ep_r_energy    : positive-only specific energy advantage, gated to h <= ceiling and
+                          CAS >= speed floor (0.005 * max(0, tanh(dEs/2000)))
       7. ep_r_deck      : kinetic hard-deck penalty (-0.15)
       8. ep_r_speed     : EMA calibrated airspeed stall gate (-0.15)
       9. ep_r_ceil      : high-altitude ceiling penalty (-0.12)
@@ -44,9 +45,20 @@ class CombatAdvReward(BaseRewardFunction):
         self.ta_gate_max_deg = float(getattr(config, "ta_gate_max_deg", 150.0))
         self.ta_gate_full_deg = float(getattr(config, "ta_gate_full_deg", 60.0))
 
-        self.w_cone_hold = float(getattr(config, "w_cone_hold", 0.05))
+        self.w_cone_hold = float(getattr(config, "w_cone_hold", 0.12))
         self.w_cone_pbrs = float(getattr(config, "w_cone_pbrs", 0.01))
         self.pbrs_gamma = float(getattr(config, "pbrs_gamma", 0.99))
+
+        # Hold corridor, aligned with the tail_tracking telemetry band so that the
+        # Stage A spawn range (1400-2000 m) already carries a usable gradient.
+        self.hold_ao_max_deg = float(getattr(config, "hold_ao_max_deg", 30.0))
+        self.hold_ta_max_deg = float(getattr(config, "hold_ta_max_deg", 60.0))
+        self.hold_dist_min_m = float(getattr(config, "hold_dist_min_m", 300.0))
+        self.hold_dist_max_m = float(getattr(config, "hold_dist_max_m", 3000.0))
+        self.hold_dist_center_m = float(getattr(config, "hold_dist_center_m", 1200.0))
+        self.hold_dist_sigma_m = float(getattr(config, "hold_dist_sigma_m", 700.0))
+        self.hold_ao_scale = float(getattr(config, "hold_ao_scale", 3.0))
+        self.hold_ta_scale = float(getattr(config, "hold_ta_scale", 1.5))
 
         self.w_energy = float(getattr(config, "w_energy", 0.005))
         self.energy_scale_m = float(getattr(config, "energy_scale_m", 2000.0))
@@ -122,6 +134,22 @@ class CombatAdvReward(BaseRewardFunction):
         dist_term = math.exp(-abs(geom["distance_m"] - 600.0) / 1000.0)
         return ta_gate * ao_term * ta_term * dist_term
 
+    def _hold_phi(self, geom: Dict[str, float]) -> float:
+        """Smooth 0..1 hold kernel inside the 300-3000 m tail corridor."""
+        if not (
+            self.hold_dist_min_m <= geom["distance_m"] <= self.hold_dist_max_m
+            and geom["ao_deg"] < self.hold_ao_max_deg
+            and geom["ta_deg"] < self.hold_ta_max_deg
+        ):
+            return 0.0
+        dist_term = math.exp(
+            -((geom["distance_m"] - self.hold_dist_center_m) ** 2)
+            / (2.0 * self.hold_dist_sigma_m ** 2)
+        )
+        ao_term = math.cos(math.radians(geom["ao_deg"] * self.hold_ao_scale))
+        ta_term = math.cos(math.radians(geom["ta_deg"] * self.hold_ta_scale))
+        return dist_term * ao_term * ta_term
+
     def reset(self, task, env):
         self.reward_trajectory.clear()
         self.ema_vc = {}
@@ -188,11 +216,15 @@ class CombatAdvReward(BaseRewardFunction):
         phi_curr = self._cone_potential(geom)
         phi_prev = self.prev_phi[agent_id]
         self.prev_phi[agent_id] = phi_curr
-        r_cone_hold = self.w_cone_hold if geom["in_tail_cone"] > 0.5 else 0.0
+        r_cone_hold = self.w_cone_hold * self._hold_phi(geom)
         r_cone_pbrs = self.w_cone_pbrs * (self.pbrs_gamma * phi_curr - phi_prev)
 
-        # 6. Positive-only specific energy advantage (0.005)
-        r_energy = self.w_energy * max(0.0, math.tanh(geom["delta_es_m"] / self.energy_scale_m))
+        # 6. Positive-only specific energy advantage, gated to the valid envelope:
+        # above the ceiling or below the calibrated-speed floor it must not pay out.
+        if float(altitude) <= self.ceil_altitude_m and smooth_speed >= self.speed_thresh_mps:
+            r_energy = self.w_energy * max(0.0, math.tanh(geom["delta_es_m"] / self.energy_scale_m))
+        else:
+            r_energy = 0.0
 
         # 7, 8, 9. Flight envelope gates (deck, EMA speed, ceiling)
         if self.deck_mode == "kinetic":

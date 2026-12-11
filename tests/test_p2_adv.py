@@ -1,5 +1,6 @@
 import math
 import sys
+import types
 import unittest
 from pathlib import Path
 import numpy as np
@@ -11,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 from algorithms.ppo.ppo_policy import PPOPolicy
 from config import get_config
 from envs.JSBSim.reward_functions.combat_adv_reward import CombatAdvReward
+from envs.JSBSim.core.catalog import Catalog as c
 from envs.JSBSim.utils.flight_geometry import compute_relative_geometry, lla_to_neu, neu_to_lla, rotate_neu_and_heading
 from envs.JSBSim.utils.utils import parse_config
 from scripts.probe_day5_compat import load_compatible_actor
@@ -77,8 +79,8 @@ class TestP2AdvGeometryAndReward(unittest.TestCase):
         self.assertAlmostEqual(rew.w_deck, 0.15)
         self.assertAlmostEqual(rew.w_speed, 0.15)
         self.assertAlmostEqual(rew.w_ceil, 0.12)
-        self.assertAlmostEqual(rew.w_align, 0.02)
-        self.assertAlmostEqual(rew.w_ramp, 0.06)
+        self.assertAlmostEqual(rew.w_align, 0.04)
+        self.assertAlmostEqual(rew.w_ramp, 0.12)
 
         # Alignment must not vanish in the TA >= 150 deg deadzone of the ramp
         self.assertEqual(rew._ta_gate(180.0), 0.0)
@@ -87,6 +89,71 @@ class TestP2AdvGeometryAndReward(unittest.TestCase):
                 r_align = rew.w_align * max(0.0, math.cos(math.radians(ao))) * math.exp(0.0)
                 self.assertGreaterEqual(r_align, 0.0)
         self.assertGreater(rew.w_align * math.cos(math.radians(45.0)), 0.0)
+
+    def test_v23_hold_corridor_and_gated_energy(self):
+        cfg = parse_config("1v1/NoWeapon/vsBaseline_p2_adv")
+        rew = CombatAdvReward(cfg)
+
+        class _StubSim:
+            """Minimal simulator stub exposing only the catalog keys the reward reads."""
+
+            def __init__(self, lon, lat, alt, vn, ve, vd, cas_ms):
+                self.values = {
+                    c.position_long_gc_deg: lon,
+                    c.position_lat_geod_deg: lat,
+                    c.position_h_sl_m: alt,
+                    c.velocities_v_north_mps: vn,
+                    c.velocities_v_east_mps: ve,
+                    c.velocities_v_down_mps: vd,
+                    c.velocities_vc_fps: cas_ms / 0.3048,
+                    c.velocities_h_dot_fps: 0.0,
+                }
+                self.is_crash = False
+                self.is_shotdown = False
+
+            def get_property_value(self, key):
+                return self.values[key]
+
+            def get_property_values(self, keys):
+                return [self.values[k] for k in keys]
+
+        def _run(ego_alt, ego_cas, ego_v, enm_alt, enm_cas, enm_v, dist_m):
+            # NEU airspeed drives delta_es; calibrated airspeed drives the envelope gate
+            lat_off = dist_m / 6371000.0 * 180.0 / math.pi
+            ego = _StubSim(120.0, 60.0, ego_alt, ego_v, 0.0, 0.0, ego_cas)
+            enm = _StubSim(120.0, 60.0 + lat_off, enm_alt, enm_v, 0.0, 0.0, enm_cas)
+            env = types.SimpleNamespace(agents={"A0100": ego, "B0100": enm})
+            task = types.SimpleNamespace(altitude_limit=2500.0)
+            rew.reset(task, env)
+            rew.get_reward(task, env, "A0100")
+            return dict(rew.totals["A0100"])
+
+        # 1. Tail position at 1700 m (Stage A spawn band) must yield a hold gradient
+        t = _run(6096.0, 240.0, 240.0, 6096.0, 240.0, 240.0, 1700.0)
+        self.assertGreater(t["ep_r_cone_hold"], 0.0)
+        self.assertAlmostEqual(
+            t["ep_r_cone_hold"],
+            rew.w_cone_hold * math.exp(-((1700.0 - 1200.0) ** 2) / (2.0 * 700.0 ** 2)),
+            places=9,
+        )
+
+        # 2. Outside the 300-3000 m corridor the hold term must vanish
+        far = _run(6096.0, 240.0, 240.0, 6096.0, 240.0, 240.0, 3500.0)
+        self.assertEqual(far["ep_r_cone_hold"], 0.0)
+        near = _run(6096.0, 240.0, 240.0, 6096.0, 240.0, 240.0, 200.0)
+        self.assertEqual(near["ep_r_cone_hold"], 0.0)
+
+        # 3. Valid envelope with positive specific-energy advantage pays out
+        valid = _run(6096.0, 240.0, 240.0, 6096.0, 150.0, 150.0, 1700.0)
+        self.assertGreater(valid["ep_r_energy"], 0.0)
+
+        # 4. Above the ceiling the energy term must be exactly zero
+        above = _run(9500.0, 240.0, 240.0, 6096.0, 150.0, 150.0, 1700.0)
+        self.assertEqual(above["ep_r_energy"], 0.0)
+
+        # 5. Below the calibrated-speed floor the energy term must be exactly zero
+        slow = _run(6096.0, 60.0, 60.0, 6096.0, 40.0, 40.0, 1700.0)
+        self.assertEqual(slow["ep_r_energy"], 0.0)
 
     def test_15_to_17_zero_padded_policy_equivalence(self):
         args = get_config().parse_args([])

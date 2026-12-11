@@ -45,11 +45,11 @@ battle_field_center: [120.0, 60.0, 0.0]
 # v2.1 reward & A+B gate calibration
 crash_penalty: -40.0
 win_reward: 40.0
-w_ramp: 0.06
-w_align: 0.02
+w_ramp: 0.12
+w_align: 0.04
 ta_gate_max_deg: 150.0
 ta_gate_full_deg: 60.0
-w_cone_hold: 0.05
+w_cone_hold: 0.12
 w_cone_pbrs: 0.01
 pbrs_gamma: 0.99
 w_energy: 0.005

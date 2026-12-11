@@ -55,6 +55,7 @@ class AdvCombatRunner(JSBSimRunner):
         self.best = -float("inf")
         self.best_path = self.run_dir / "best.pt"
         self.last_eval_step = None
+        self.rollback_peak = None
 
     def set_rates(self, index: int) -> float:
         args = self.all_args
@@ -67,10 +68,16 @@ class AdvCombatRunner(JSBSimRunner):
         return lr
 
     def should_rollback(self, score: float, steps: int) -> bool:
+        """Pure relative drawdown rule.
+
+        The previous absolute floor (`best > rollback_min_score`) silently disabled
+        the guard whenever the reward scale drifted below that constant, which
+        happened in both the v2.1 (best -25) and v2.2 (best -43) runs. Drawdown is
+        now measured only against the running peak.
+        """
         args = self.all_args
         return (
             steps >= int(getattr(args, "rollback_cooldown_steps", 160000))
-            and self.best > float(getattr(args, "rollback_min_score", 5.0))
             and score < (self.best - float(getattr(args, "rollback_margin", 15.0)))
             and self.rolled_back < int(getattr(args, "rollback_limit", 2))
         )
@@ -222,6 +229,7 @@ class AdvCombatRunner(JSBSimRunner):
             self.best = float(paired_reward)
             self.snapshot(self.best_path, total_num_steps)
         elif self.should_rollback(float(paired_reward), total_num_steps):
+            self.rollback_peak = self.best
             saved = torch.load(self.best_path, map_location="cpu")
             self.policy.actor.load_state_dict(saved["actor"])
             self.policy.critic.load_state_dict(saved["critic"])
