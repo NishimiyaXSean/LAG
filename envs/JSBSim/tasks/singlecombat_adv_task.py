@@ -14,6 +14,13 @@ class SingleCombatAdvTask(SingleCombatTask):
         self.use_energy_obs = bool(getattr(config, "use_energy_obs", True))
         self.advantage_eps = float(getattr(config, "advantage_eps", 395.8411268394256))
         self.altitude_limit = float(getattr(config, "altitude_limit", 2500.0))
+        # Mid-range tail-tracking band for the tail_tracking_ratio telemetry metric.
+        # Deliberately decoupled from the close-range cone bonus (150-1000 m) inside
+        # CombatAdvReward: that one stays untouched.
+        self.track_ao_max_deg = float(getattr(config, "track_ao_max_deg", 30.0))
+        self.track_ta_max_deg = float(getattr(config, "track_ta_max_deg", 60.0))
+        self.track_dist_min_m = float(getattr(config, "track_dist_min_m", 300.0))
+        self.track_dist_max_m = float(getattr(config, "track_dist_max_m", 3000.0))
         super().__init__(config)
         # Replace the inherited Altitude/Posture/EventDriven stack with the v2.1 set
         self.load_reward_function()
@@ -35,8 +42,10 @@ class SingleCombatAdvTask(SingleCombatTask):
         self.ego_id = env.ego_ids[0]
         self.enm_id = env.enm_ids[0]
         self._ep_steps = 0
+        self._episode_terminated = False
         self._min_vc_mps: Dict[str, float] = {}
         self._cone_steps: Dict[str, int] = {}
+        self._track_steps: Dict[str, int] = {}
         self._cum_s_geom: Dict[str, float] = {}
         self._ata_sum: Dict[str, float] = {}
         self._delta_es_sum: Dict[str, float] = {}
@@ -45,6 +54,7 @@ class SingleCombatAdvTask(SingleCombatTask):
             vc_mps = float(sim.get_property_value(c.velocities_vc_fps)) * 0.3048
             self._min_vc_mps[uid] = vc_mps
             self._cone_steps[uid] = 0
+            self._track_steps[uid] = 0
             self._cum_s_geom[uid] = 0.0
             self._ata_sum[uid] = 0.0
             self._delta_es_sum[uid] = 0.0
@@ -89,6 +99,11 @@ class SingleCombatAdvTask(SingleCombatTask):
         reward, info = super().get_reward(env, agent_id, info)
         geom = self.combat_reward.last_geom[agent_id]
         self._cone_steps[agent_id] += int(geom["in_tail_cone"] > 0.5)
+        self._track_steps[agent_id] += int(
+            geom["ao_deg"] < self.track_ao_max_deg
+            and geom["ta_deg"] < self.track_ta_max_deg
+            and self.track_dist_min_m <= geom["distance_m"] <= self.track_dist_max_m
+        )
         self._cum_s_geom[agent_id] += float(geom["s_geom"])
         self._ata_sum[agent_id] += float(geom["ao_deg"])
         self._delta_es_sum[agent_id] += float(geom["delta_es_m"])
@@ -101,6 +116,18 @@ class SingleCombatAdvTask(SingleCombatTask):
             info["distance_m"] = float(geom["distance_m"])
             info["in_wez"] = bool(geom["in_tail_cone"] > 0.5)
             info["delta_es_m"] = float(geom["delta_es_m"])
+
+        # BaseEnv.step() calls get_termination() BEFORE get_reward(), so the channel
+        # snapshot taken there misses the terminal +/-40 event term. Re-snapshot once
+        # the terminal reward of this step has been accumulated into totals.
+        if (
+            self._episode_terminated
+            and agent_id == self.ego_id
+            and bool(getattr(self.config, "log_reward_channels", True))
+        ):
+            info["log_reward_channels"] = True
+            for ch, val in self.combat_reward.totals[self.ego_id].items():
+                info[ch] = float(val)
         return reward, info
 
     def _diagnose_crash(self, sim) -> Tuple[bool, str]:
@@ -127,8 +154,10 @@ class SingleCombatAdvTask(SingleCombatTask):
 
         if done and agent_id == self.ego_id:
             steps = max(1, int(env.current_step))
-            tail_ratio = float(self._cone_steps[self.ego_id]) / float(steps)
+            wez_ratio = float(self._cone_steps[self.ego_id]) / float(steps)
+            tail_ratio = float(self._track_steps[self.ego_id]) / float(steps)
             delta_s = float(self._cum_s_geom[self.ego_id])
+            self._episode_terminated = True
 
             if ego_crashed:
                 adv_win = 0
@@ -158,7 +187,7 @@ class SingleCombatAdvTask(SingleCombatTask):
             info["crash_reason"] = ego_reason if ego_crashed else "none"
             info["done_reason"] = done_reason
             info["min_airspeed_mps"] = float(self._min_vc_mps[self.ego_id])
-            info["wez_ratio"] = tail_ratio
+            info["wez_ratio"] = wez_ratio
             info["tail_tracking_ratio"] = tail_ratio
             info["mean_ata_deg"] = float(self._ata_sum[self.ego_id]) / float(steps)
             info["mean_delta_es_m"] = float(self._delta_es_sum[self.ego_id]) / float(steps)
