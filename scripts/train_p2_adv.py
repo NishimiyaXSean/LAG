@@ -61,7 +61,10 @@ class AdvCombatRunner(JSBSimRunner):
         args = self.all_args
         total_updates = max(1, self.num_env_steps // (self.buffer_size * self.n_rollout_threads))
         fraction = min(index / max(1, total_updates - 1), 1.0)
-        lr = (args.lr + fraction * (args.final_lr - args.lr)) * (0.5 ** self.rolled_back)
+        # Rollback penalty is multiplicative; without a floor eight rollbacks drive
+        # the learning rate to ~5e-7 and freeze the optimiser for the rest of the run.
+        lr_scale = max(0.5, 0.5 ** self.rolled_back)
+        lr = (args.lr + fraction * (args.final_lr - args.lr)) * lr_scale
         actor, critic = self.policy.optimizer.param_groups
         actor["lr"] = lr
         critic["lr"] = 2.0 * lr
@@ -114,7 +117,11 @@ class AdvCombatRunner(JSBSimRunner):
             raise ValueError(f"Nonfinite PPO update at update {self.updates}: {info}")
 
         entropy = -float(info["policy_entropy_loss"])
-        if entropy < 0.2:
+        # Threshold is expressed in the per-sample scale used by the standard
+        # batch-mean entropy (uniform reference ~0.0145 for 41x41x41x30). The old
+        # 0.2 constant came from the per_sample_entropy=True scale and would now
+        # fire on every update, ramping entropy_coef to the 0.05 cap.
+        if entropy < float(getattr(self.all_args, "entropy_floor", 0.002)):
             self.trainer.entropy_coef = min(0.05, coef * 1.5)
 
         self.updates += 1
