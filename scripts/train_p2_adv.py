@@ -270,7 +270,37 @@ class AdvCombatRunner(JSBSimRunner):
             self.eval(self.total_num_steps)
             self.save_checkpoint(self.total_num_steps)
 
-    def evaluate_gate(self, total_num_steps: int, gate_mode: str = "200k") -> dict:
+    def load_checkpoint_into_policy(self, path: Path) -> int:
+        """Load an actor/critic snapshot and return its recorded training step."""
+        raw = torch.load(path, map_location="cpu")
+        if isinstance(raw, dict) and "actor" in raw:
+            self.policy.actor.load_state_dict(raw["actor"])
+            if "critic" in raw:
+                self.policy.critic.load_state_dict(raw["critic"])
+            step = int(raw.get("steps", -1))
+        else:
+            self.policy.actor.load_state_dict(raw)
+            step = -1
+        self.policy.prep_rollout()
+        return step
+
+    def load_best_for_gate(self):
+        """Prefer the best checkpoint; fall back to actor_latest.pt."""
+        best = self.run_dir / "best.pt"
+        if best.exists():
+            step = self.load_checkpoint_into_policy(best)
+            logging.info("Gate target: best.pt (step=%s)", step)
+            return "best.pt", step
+        latest = self.run_dir / "actor_latest.pt"
+        if latest.exists():
+            step = self.load_checkpoint_into_policy(latest)
+            logging.info("Gate target: actor_latest.pt (no best.pt found)")
+            return "actor_latest.pt", step
+        logging.warning("Gate target: in-memory policy (no checkpoint on disk)")
+        return "in_memory", -1
+
+    def evaluate_gate(self, total_num_steps: int, gate_mode: str = "200k",
+                      report_name: str = None, extra: dict = None) -> dict:
         """Execute full 192-episode gate suite: 128 B/C episodes (32 B + 32 C pairs) + 64 Stage A episodes (32 A pairs)."""
         records = self.run_paired_suite(
             total_num_steps=total_num_steps,
@@ -340,7 +370,10 @@ class AdvCombatRunner(JSBSimRunner):
             "checks": checks,
             "GATE_PASSED": all(checks.values()),
         }
-        (self.run_dir / f"gate_{gate_mode}_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        if extra:
+            report.update(extra)
+        name = report_name or f"gate_{gate_mode}_report.json"
+        (self.run_dir / name).write_text(json.dumps(report, indent=2), encoding="utf-8")
         return report
 
 
@@ -393,7 +426,13 @@ def main():
         runner.run()
         if not opts.smoke:
             gate_mode = "500k" if args.num_env_steps >= 500000 else "200k"
-            gate_report = runner.evaluate_gate(args.num_env_steps, gate_mode=gate_mode)
+            ckpt_name, ckpt_step = runner.load_best_for_gate()
+            gate_report = runner.evaluate_gate(
+                args.num_env_steps,
+                gate_mode=gate_mode,
+                report_name=f"gate_{int(args.num_env_steps // 1000)}k_report.json",
+                extra={"evaluated_checkpoint": ckpt_name, "evaluated_best_step": ckpt_step},
+            )
             print(json.dumps(gate_report, indent=2), flush=True)
     finally:
         envs.close()
