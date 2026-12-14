@@ -53,6 +53,7 @@ class AdvCombatRunner(JSBSimRunner):
         self.rolled_back = 0
         self.history: List[float] = []
         self.best = -float("inf")
+        self.best_crash_rate = None
         self.best_path = self.run_dir / "best.pt"
         self.last_eval_step = None
         self.rollback_peak = None
@@ -70,20 +71,29 @@ class AdvCombatRunner(JSBSimRunner):
         critic["lr"] = 2.0 * lr
         return lr
 
-    def should_rollback(self, score: float, steps: int) -> bool:
-        """Pure relative drawdown rule.
+    def should_rollback(self, score: float, steps: int, crash_rate: float = None) -> bool:
+        """Relative drawdown OR crash-spike rule.
 
         The previous absolute floor (`best > rollback_min_score`) silently disabled
         the guard whenever the reward scale drifted below that constant, which
         happened in both the v2.1 (best -25) and v2.2 (best -43) runs. Drawdown is
         now measured only against the running peak.
+
+        A pure drawdown test also misses the "low-crash dogfight -> high-crash dive"
+        relapse: the v2.3 run fell from crash 0.203 at 296k to 0.875 at 328k while the
+        score only moved 1.69 points. The crash-spike clause catches that regime shift.
         """
         args = self.all_args
-        return (
-            steps >= int(getattr(args, "rollback_cooldown_steps", 160000))
-            and score < (self.best - float(getattr(args, "rollback_margin", 15.0)))
-            and self.rolled_back < int(getattr(args, "rollback_limit", 2))
-        )
+        if steps < int(getattr(args, "rollback_cooldown_steps", 160000)):
+            return False
+        if self.rolled_back >= int(getattr(args, "rollback_limit", 2)):
+            return False
+        if score < (self.best - float(getattr(args, "rollback_margin", 15.0))):
+            return True
+        crash_margin = float(getattr(args, "rollback_crash_margin", 0.35))
+        if crash_rate is not None and self.best_crash_rate is not None:
+            return float(crash_rate) > float(self.best_crash_rate) + crash_margin
+        return False
 
     def snapshot(self, path: Path, steps: int):
         state = {
@@ -234,8 +244,9 @@ class AdvCombatRunner(JSBSimRunner):
         self.history.append(float(paired_reward))
         if paired_reward > self.best:
             self.best = float(paired_reward)
+            self.best_crash_rate = float(paired_crash)
             self.snapshot(self.best_path, total_num_steps)
-        elif self.should_rollback(float(paired_reward), total_num_steps):
+        elif self.should_rollback(float(paired_reward), total_num_steps, float(paired_crash)):
             self.rollback_peak = self.best
             saved = torch.load(self.best_path, map_location="cpu")
             self.policy.actor.load_state_dict(saved["actor"])

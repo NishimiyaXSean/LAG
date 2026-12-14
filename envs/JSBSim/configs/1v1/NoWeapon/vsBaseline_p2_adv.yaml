@@ -74,14 +74,14 @@ training:
   n_eval_rollout_threads: 4
   buffer_size: 2000
   num_env_steps: 200000
-  ppo_epoch: 3
+  ppo_epoch: 8
   num_mini_batch: 8
   use_clipped_value_loss: true
   clip_param: 0.2
-  entropy_coef: 0.005
+  entropy_coef: 0.002
   entropy_floor: 0.002
   per_sample_entropy: false
-  lr: 0.0002
+  lr: 0.0003
   final_lr: 0.00005
   eval_interval: 4
   eval_pairs: 16
