@@ -64,7 +64,8 @@ class AdvCombatRunner(JSBSimRunner):
         fraction = min(index / max(1, total_updates - 1), 1.0)
         # Rollback penalty is multiplicative; without a floor eight rollbacks drive
         # the learning rate to ~5e-7 and freeze the optimiser for the rest of the run.
-        lr_scale = max(0.5, 0.5 ** self.rolled_back)
+        # Floor raised to 0.75 so the second half keeps enough lr to refine high-g turns.
+        lr_scale = max(0.75, 0.5 ** self.rolled_back)
         lr = (args.lr + fraction * (args.final_lr - args.lr)) * lr_scale
         actor, critic = self.policy.optimizer.param_groups
         actor["lr"] = lr
@@ -72,28 +73,34 @@ class AdvCombatRunner(JSBSimRunner):
         return lr
 
     def should_rollback(self, score: float, steps: int, crash_rate: float = None) -> bool:
-        """Relative drawdown OR crash-spike rule.
+        """Rollback requires a drawdown AND a crash spike (strict AND).
 
-        The previous absolute floor (`best > rollback_min_score`) silently disabled
-        the guard whenever the reward scale drifted below that constant, which
-        happened in both the v2.1 (best -25) and v2.2 (best -43) runs. Drawdown is
-        now measured only against the running peak.
+        v2.1/v2.2 lesson: an absolute floor (`best > rollback_min_score`) silently
+        disabled the guard once the reward scale drifted below it. Drawdown is now
+        measured only against the running peak.
 
-        A pure drawdown test also misses the "low-crash dogfight -> high-crash dive"
-        relapse: the v2.3 run fell from crash 0.203 at 296k to 0.875 at 328k while the
-        score only moved 1.69 points. The crash-spike clause catches that regime shift.
+        v2.3 lesson: a pure drawdown test missed the "low-crash dogfight -> high-crash
+        dive" relapse (296k crash 0.203 -> 328k 0.875 while the score moved 1.69).
+
+        v2.6 lesson: combining those two clauses with OR created a limit cycle. The
+        best point had crash 0.0, so every later eval with crash > 0.35 counted as a
+        spike and reset the policy every cooldown window (41 rollbacks) — the run was
+        pinned to its 424k weights and entropy never contracted (-0.8%). Both
+        conditions must now hold together, so a still-competitive score is not
+        interrupted by crash noise, and a crash spike on a healthy score is tolerated.
         """
         args = self.all_args
         if steps < int(getattr(args, "rollback_cooldown_steps", 160000)):
             return False
         if self.rolled_back >= int(getattr(args, "rollback_limit", 2)):
             return False
-        if score < (self.best - float(getattr(args, "rollback_margin", 15.0))):
-            return True
+        drawdown = score < (self.best - float(getattr(args, "rollback_margin", 15.0)))
+        if not drawdown:
+            return False
+        if crash_rate is None or self.best_crash_rate is None:
+            return False
         crash_margin = float(getattr(args, "rollback_crash_margin", 0.35))
-        if crash_rate is not None and self.best_crash_rate is not None:
-            return float(crash_rate) > float(self.best_crash_rate) + crash_margin
-        return False
+        return float(crash_rate) > float(self.best_crash_rate) + crash_margin
 
     def snapshot(self, path: Path, steps: int):
         state = {

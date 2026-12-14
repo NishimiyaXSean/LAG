@@ -79,7 +79,7 @@ training:
   num_mini_batch: 8
   use_clipped_value_loss: true
   clip_param: 0.2
-  entropy_coef: 0.002
+  entropy_coef: 0.0008
   entropy_floor: 0.002
   per_sample_entropy: false
   lr: 0.0003
@@ -88,4 +88,4 @@ training:
   eval_pairs: 16
   rollback_cooldown_steps: 96000
   rollback_min_score: -30.0
-  rollback_limit: 50
+  rollback_limit: 10
