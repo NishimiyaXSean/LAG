@@ -1,4 +1,4 @@
-"""v2.3 Nine-Channel Air Combat Maneuvering & Envelope Reward."""
+"""v2.4 Ten-Channel Air Combat Maneuvering & Envelope Reward."""
 import math
 from typing import Dict
 
@@ -10,23 +10,28 @@ from .reward_function_base import BaseRewardFunction
 
 class CombatAdvReward(BaseRewardFunction):
     """
-    Nine-channel v2.3 reward:
+    Ten-channel v2.4 reward:
       1. ep_r_event     : terminal self-crash (-40.0) / opponent-crash (+40.0), once per episode
       2. ep_r_ramp      : soft TA-gated (150-180 deg zero-grad) linear AO ramp (0.12)
       3. ep_r_align     : TA-independent nose-on-target guidance (0.04 * cos(AO) * dist_weight)
-      4. ep_r_cone_hold : smooth Gaussian hold inside the 300-3000 m tail corridor (0.12)
-      5. ep_r_cone_pbrs : potential-based cone shaping (0.01 * (gamma * Phi' - Phi))
-      6. ep_r_energy    : positive-only specific energy advantage, gated to h <= ceiling and
+      4. ep_r_adv       : dense relative-aspect advantage gain, positive part only
+                          (0.08 * max(0, (cos(AO_ego) - cos(AO_opp)) * dist_weight)),
+                          gated to h <= ceiling and CAS >= speed floor. Pays nothing when both
+                          aircraft point equally well, so a parallel outer-circle trail scores 0.
+      5. ep_r_cone_hold : smooth Gaussian hold inside the 300-3000 m tail corridor (0.12)
+      6. ep_r_cone_pbrs : potential-based cone shaping (0.01 * (gamma * Phi' - Phi))
+      7. ep_r_energy    : positive-only specific energy advantage, gated to h <= ceiling and
                           CAS >= speed floor (0.005 * max(0, tanh(dEs/2000)))
-      7. ep_r_deck      : kinetic hard-deck penalty (-0.15)
-      8. ep_r_speed     : EMA calibrated airspeed stall gate (-0.15)
-      9. ep_r_ceil      : high-altitude ceiling penalty (-0.12)
+      8. ep_r_deck      : kinetic hard-deck penalty (-0.15)
+      9. ep_r_speed     : EMA calibrated airspeed stall gate (-0.15)
+     10. ep_r_ceil      : high-altitude ceiling penalty (-0.12)
     """
 
     channels = (
         "ep_r_event",
         "ep_r_ramp",
         "ep_r_align",
+        "ep_r_adv",
         "ep_r_cone_hold",
         "ep_r_cone_pbrs",
         "ep_r_energy",
@@ -42,6 +47,7 @@ class CombatAdvReward(BaseRewardFunction):
 
         self.w_ramp = float(getattr(config, "w_ramp", 0.06))
         self.w_align = float(getattr(config, "w_align", 0.02))
+        self.w_adv = float(getattr(config, "w_adv", 0.08))
         self.ta_gate_max_deg = float(getattr(config, "ta_gate_max_deg", 150.0))
         self.ta_gate_full_deg = float(getattr(config, "ta_gate_full_deg", 60.0))
 
@@ -212,21 +218,33 @@ class CombatAdvReward(BaseRewardFunction):
         # gradient in the head-on / long-range phase where ta_gate is identically zero.
         r_align = self.w_align * max(0.0, math.cos(math.radians(geom["ao_deg"]))) * dist_weight
 
-        # 4 & 5. Cone hold (0.05) + potential-based shaping (0.01)
+        # 4. Dense relative-aspect advantage gain. Zero when both aircraft point equally
+        # well at each other (the outer-circle parallel trail case); positive only when the
+        # ego presses in and turns the opponent, which is what feeds delta_s_geom past eps.
+        geom_opp = self._compute_agent_geom(env, opp_id)
+        delta_ang = (
+            math.cos(math.radians(geom["ao_deg"])) - math.cos(math.radians(geom_opp["ao_deg"]))
+        ) * dist_weight
+        if float(altitude) <= self.ceil_altitude_m and smooth_speed >= self.speed_thresh_mps:
+            r_adv = self.w_adv * max(0.0, float(delta_ang))
+        else:
+            r_adv = 0.0
+
+        # 5 & 6. Cone hold (0.05) + potential-based shaping (0.01)
         phi_curr = self._cone_potential(geom)
         phi_prev = self.prev_phi[agent_id]
         self.prev_phi[agent_id] = phi_curr
         r_cone_hold = self.w_cone_hold * self._hold_phi(geom)
         r_cone_pbrs = self.w_cone_pbrs * (self.pbrs_gamma * phi_curr - phi_prev)
 
-        # 6. Positive-only specific energy advantage, gated to the valid envelope:
+        # 7. Positive-only specific energy advantage, gated to the valid envelope:
         # above the ceiling or below the calibrated-speed floor it must not pay out.
         if float(altitude) <= self.ceil_altitude_m and smooth_speed >= self.speed_thresh_mps:
             r_energy = self.w_energy * max(0.0, math.tanh(geom["delta_es_m"] / self.energy_scale_m))
         else:
             r_energy = 0.0
 
-        # 7, 8, 9. Flight envelope gates (deck, EMA speed, ceiling)
+        # 8, 9, 10. Flight envelope gates (deck, EMA speed, ceiling)
         if self.deck_mode == "kinetic":
             deck_floor = kinetic_deck(geom["ego_speed_mps"], climb_rate, self.deck_base_altitude)
             margin = deck_floor - float(altitude)
@@ -240,6 +258,7 @@ class CombatAdvReward(BaseRewardFunction):
             r_event,
             r_ramp,
             r_align,
+            r_adv,
             r_cone_hold,
             r_cone_pbrs,
             r_energy,

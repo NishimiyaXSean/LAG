@@ -66,20 +66,73 @@ class TestP2AdvGeometryAndReward(unittest.TestCase):
         worst_inside_total = rew.w_cone_hold + rew.w_cone_pbrs * (rew.pbrs_gamma * phi_edge - phi_max)
         self.assertGreater(worst_inside_total, 0.0)
 
+    def test_v24_relative_aspect_advantage_gain(self):
+        cfg = parse_config("1v1/NoWeapon/vsBaseline_p2_adv")
+        rew = CombatAdvReward(cfg)
+
+        class _Sim:
+            def __init__(self, lon, lat, alt, vn, ve, vd, cas_ms):
+                self.values = {
+                    c.position_long_gc_deg: lon,
+                    c.position_lat_geod_deg: lat,
+                    c.position_h_sl_m: alt,
+                    c.velocities_v_north_mps: vn,
+                    c.velocities_v_east_mps: ve,
+                    c.velocities_v_down_mps: vd,
+                    c.velocities_vc_fps: cas_ms / 0.3048,
+                    c.velocities_h_dot_fps: 0.0,
+                }
+                self.is_crash = False
+                self.is_shotdown = False
+
+            def get_property_value(self, key):
+                return self.values[key]
+
+            def get_property_values(self, keys):
+                return [self.values[k] for k in keys]
+
+        def _run(ego_alt, ego_cas, enm_alt, enm_cas, ego_v, enm_v, dist_m=1700.0):
+            lat_off = dist_m / 6371000.0 * 180.0 / math.pi
+            ego = _Sim(120.0, 60.0, ego_alt, ego_v[0], ego_v[1], 0.0, ego_cas)
+            enm = _Sim(120.0, 60.0 + lat_off, enm_alt, enm_v[0], enm_v[1], 0.0, enm_cas)
+            env = types.SimpleNamespace(agents={"A0100": ego, "B0100": enm})
+            task = types.SimpleNamespace(altitude_limit=2500.0)
+            rew.reset(task, env)
+            rew.get_reward(task, env, "A0100")
+            return dict(rew.totals["A0100"])
+
+        # 1. Pressing in: ego points down the LOS, opponent is beam-on -> positive gain
+        press = _run(6096.0, 240.0, 6096.0, 240.0, (240.0, 0.0), (0.0, 240.0))
+        self.assertGreater(press["ep_r_adv"], 0.0)
+
+        # 2. Parallel outer-circle trail: equal aspect on both sides -> exactly zero
+        parallel = _run(6096.0, 240.0, 6096.0, 240.0, (0.0, 240.0), (0.0, 240.0))
+        self.assertAlmostEqual(parallel["ep_r_adv"], 0.0, places=9)
+
+        # 3. Above the ceiling the term must be zero even while pressing in
+        above = _run(9500.0, 240.0, 6096.0, 240.0, (240.0, 0.0), (0.0, 240.0))
+        self.assertEqual(above["ep_r_adv"], 0.0)
+
+        # 4. Below the calibrated-speed floor the term must be zero
+        slow = _run(6096.0, 60.0, 6096.0, 240.0, (240.0, 0.0), (0.0, 240.0))
+        self.assertEqual(slow["ep_r_adv"], 0.0)
+
     def test_v22_channel_set_and_envelope_weights(self):
         cfg = parse_config("1v1/NoWeapon/vsBaseline_p2_adv")
         rew = CombatAdvReward(cfg)
 
-        # 9 channels, with the new TA-independent alignment term registered
-        self.assertEqual(len(rew.channels), 9)
+        # 10 channels: alignment plus the dense relative-aspect advantage term
+        self.assertEqual(len(rew.channels), 10)
         self.assertIn("ep_r_align", rew.channels)
-        self.assertEqual(len(set(rew.channels)), 9)
+        self.assertIn("ep_r_adv", rew.channels)
+        self.assertEqual(len(set(rew.channels)), 10)
 
         # Envelope weights aligned with the hard deck, plus the alignment/ramp split
         self.assertAlmostEqual(rew.w_deck, 0.15)
         self.assertAlmostEqual(rew.w_speed, 0.15)
         self.assertAlmostEqual(rew.w_ceil, 0.12)
         self.assertAlmostEqual(rew.w_align, 0.04)
+        self.assertAlmostEqual(rew.w_adv, 0.08)
         self.assertAlmostEqual(rew.w_ramp, 0.12)
 
         # Alignment must not vanish in the TA >= 150 deg deadzone of the ramp

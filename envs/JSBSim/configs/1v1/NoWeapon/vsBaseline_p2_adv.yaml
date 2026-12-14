@@ -47,6 +47,7 @@ crash_penalty: -40.0
 win_reward: 40.0
 w_ramp: 0.12
 w_align: 0.04
+w_adv: 0.08
 ta_gate_max_deg: 150.0
 ta_gate_full_deg: 60.0
 w_cone_hold: 0.12
@@ -87,4 +88,4 @@ training:
   eval_pairs: 16
   rollback_cooldown_steps: 96000
   rollback_min_score: -30.0
-  rollback_limit: 10
+  rollback_limit: 50
