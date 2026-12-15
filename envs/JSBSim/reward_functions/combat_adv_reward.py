@@ -1,4 +1,4 @@
-"""v2.4 Ten-Channel Air Combat Maneuvering & Envelope Reward."""
+"""v2.8 Eleven-Channel Air Combat Maneuvering, Envelope & PBRS Approach Reward."""
 import math
 from typing import Dict
 
@@ -10,21 +10,27 @@ from .reward_function_base import BaseRewardFunction
 
 class CombatAdvReward(BaseRewardFunction):
     """
-    Ten-channel v2.4 reward:
+    Eleven-channel v2.8 reward:
       1. ep_r_event     : terminal self-crash (-40.0) / opponent-crash (+40.0), once per episode
       2. ep_r_ramp      : soft TA-gated (150-180 deg zero-grad) linear AO ramp (0.12)
-      3. ep_r_align     : TA-independent nose-on-target guidance (0.04 * cos(AO) * dist_weight)
+      3. ep_r_align     : TA-independent nose-on-target guidance with C0 exponential distance
+                          gate exp(-max(0, d - 1500)/1500) (0.04 * cos(AO) * align_gate)
       4. ep_r_adv       : dense relative-aspect advantage gain, positive part only
                           (0.08 * max(0, (cos(AO_ego) - cos(AO_opp)) * dist_weight)),
                           gated to h <= ceiling and CAS >= speed floor. Pays nothing when both
                           aircraft point equally well, so a parallel outer-circle trail scores 0.
-      5. ep_r_cone_hold : smooth Gaussian hold inside the 300-3000 m tail corridor (0.12)
+      5. ep_r_cone_hold : smooth Gaussian hold inside the 300-3000 m tail corridor (0.24)
       6. ep_r_cone_pbrs : potential-based cone shaping (0.01 * (gamma * Phi' - Phi))
       7. ep_r_energy    : positive-only specific energy advantage, gated to h <= ceiling and
-                          CAS >= speed floor (0.005 * max(0, tanh(dEs/2000)))
+                          CAS >= speed floor, with C0 exponential distance gate
+                          exp(-max(0, d - 2000)/1000) (0.005 * max(0, tanh(dEs/2000)) * gate)
       8. ep_r_deck      : kinetic hard-deck penalty (-0.15)
       9. ep_r_speed     : EMA calibrated airspeed stall gate (-0.15)
      10. ep_r_ceil      : high-altitude ceiling penalty (-0.12)
+     11. ep_r_close     : potential-based linear-ramp range-closure shaping
+                          Phi_d(d) = clip((5000 - d)/(5000 - 1200), 0, 1),
+                          r_close = w_close * (gamma * Phi_d(d_t) - Phi_d(d_{t-1})),
+                          zero on the first step of an episode (w_close = 0.05).
     """
 
     channels = (
@@ -38,6 +44,7 @@ class CombatAdvReward(BaseRewardFunction):
         "ep_r_deck",
         "ep_r_speed",
         "ep_r_ceil",
+        "ep_r_close",
     )
 
     def __init__(self, config):
@@ -51,7 +58,7 @@ class CombatAdvReward(BaseRewardFunction):
         self.ta_gate_max_deg = float(getattr(config, "ta_gate_max_deg", 150.0))
         self.ta_gate_full_deg = float(getattr(config, "ta_gate_full_deg", 60.0))
 
-        self.w_cone_hold = float(getattr(config, "w_cone_hold", 0.12))
+        self.w_cone_hold = float(getattr(config, "w_cone_hold", 0.24))
         self.w_cone_pbrs = float(getattr(config, "w_cone_pbrs", 0.01))
         self.pbrs_gamma = float(getattr(config, "pbrs_gamma", 0.99))
 
@@ -68,6 +75,18 @@ class CombatAdvReward(BaseRewardFunction):
 
         self.w_energy = float(getattr(config, "w_energy", 0.005))
         self.energy_scale_m = float(getattr(config, "energy_scale_m", 2000.0))
+
+        # v2.8 continuous distance gates (knee / length in metres)
+        self.align_gate_knee_m = float(getattr(config, "align_gate_knee_m", 1500.0))
+        self.align_gate_len_m = float(getattr(config, "align_gate_len_m", 1500.0))
+        self.energy_gate_knee_m = float(getattr(config, "energy_gate_knee_m", 2000.0))
+        self.energy_gate_len_m = float(getattr(config, "energy_gate_len_m", 1000.0))
+
+        # v2.8 linear-ramp PBRS range-closure potential
+        self.w_close = float(getattr(config, "w_close", 0.05))
+        self.close_gamma = float(getattr(config, "close_gamma", getattr(config, "pbrs_gamma", 0.99)))
+        self.close_phi_min_m = float(getattr(config, "close_phi_min_m", 1200.0))
+        self.close_phi_max_m = float(getattr(config, "close_phi_max_m", 5000.0))
 
         self.deck_mode = getattr(config, "deck_mode", "kinetic")
         self.deck_base_altitude = float(getattr(config, "deck_base_altitude_m", 2850.0))
@@ -87,6 +106,7 @@ class CombatAdvReward(BaseRewardFunction):
 
         self.ema_vc: Dict[str, float] = {}
         self.prev_phi: Dict[str, float] = {}
+        self._prev_phi_d: Dict[str, float] = {}
         self.totals: Dict[str, Dict[str, float]] = {}
         self.last_geom: Dict[str, Dict[str, float]] = {}
         self._event_awarded: Dict[str, bool] = {}
@@ -131,6 +151,24 @@ class CombatAdvReward(BaseRewardFunction):
         span = max(1e-6, self.ta_gate_max_deg - self.ta_gate_full_deg)
         return max(0.0, min(1.0, (self.ta_gate_max_deg - ta_deg) / span))
 
+    # ------------------------------------------------------------------ v2.8 gates
+    def _align_dist_gate(self, distance_m: float) -> float:
+        """C0 continuous exponential decay for the alignment channel (knee 1500 m)."""
+        return math.exp(-max(0.0, float(distance_m) - self.align_gate_knee_m) / self.align_gate_len_m)
+
+    def _energy_dist_gate(self, distance_m: float) -> float:
+        """C0 continuous exponential decay for the energy channel (knee 2000 m).
+
+        Replaces the pre-v2.8 piecewise plateau that left the energy term ungated
+        at long range (the 9-11 km loiter optimum).
+        """
+        return math.exp(-max(0.0, float(distance_m) - self.energy_gate_knee_m) / self.energy_gate_len_m)
+
+    def _phi_d(self, distance_m: float) -> float:
+        """Linear ramp potential in [0, 1]: 0 at >=5000 m, 1 at <=1200 m."""
+        span = max(1e-6, self.close_phi_max_m - self.close_phi_min_m)
+        return min(1.0, max(0.0, (self.close_phi_max_m - float(distance_m)) / span))
+
     def _cone_potential(self, geom: Dict[str, float]) -> float:
         ta_gate = self._ta_gate(geom["ta_deg"])
         if ta_gate <= 0.0:
@@ -160,6 +198,7 @@ class CombatAdvReward(BaseRewardFunction):
         self.reward_trajectory.clear()
         self.ema_vc = {}
         self.prev_phi = {}
+        self._prev_phi_d = {}
         self.totals = {}
         self.last_geom = {}
         self._event_awarded = {}
@@ -190,6 +229,7 @@ class CombatAdvReward(BaseRewardFunction):
 
         geom = self._compute_agent_geom(env, agent_id)
         self.last_geom[agent_id] = geom
+        dist_m = float(geom["distance_m"])
 
         # 1. Terminal event (-40 self crash / +40 opponent crash), at most once per episode
         ego_crashed = bool(sim.is_crash or sim.is_shotdown or float(altitude) < float(getattr(task, "altitude_limit", 2500.0)))
@@ -207,7 +247,7 @@ class CombatAdvReward(BaseRewardFunction):
         if r_event != 0.0:
             self._event_awarded[agent_id] = True
 
-        dist_weight = math.exp(-max(0.0, geom["distance_m"] - 1000.0) / 3000.0)
+        dist_weight = math.exp(-max(0.0, dist_m - 1000.0) / 3000.0)
 
         # 2. Soft TA-gated linear AO ramp (zero-gradient deadzone in [150, 180] deg)
         ta_gate = self._ta_gate(geom["ta_deg"])
@@ -215,8 +255,8 @@ class CombatAdvReward(BaseRewardFunction):
         r_ramp = self.w_ramp * ta_gate * ao_ramp * dist_weight
 
         # 3. Nose-on-target guidance, deliberately NOT gated by TA: keeps a usable
-        # gradient in the head-on / long-range phase where ta_gate is identically zero.
-        r_align = self.w_align * max(0.0, math.cos(math.radians(geom["ao_deg"]))) * dist_weight
+        # gradient in the head-on phase; v2.8 tightens its distance decay (knee 1500 m).
+        r_align = self.w_align * max(0.0, math.cos(math.radians(geom["ao_deg"]))) * self._align_dist_gate(dist_m)
 
         # 4. Dense relative-aspect advantage gain. Zero when both aircraft point equally
         # well at each other (the outer-circle parallel trail case); positive only when the
@@ -230,17 +270,21 @@ class CombatAdvReward(BaseRewardFunction):
         else:
             r_adv = 0.0
 
-        # 5 & 6. Cone hold (0.05) + potential-based shaping (0.01)
+        # 5 & 6. Cone hold + potential-based cone shaping
         phi_curr = self._cone_potential(geom)
         phi_prev = self.prev_phi[agent_id]
         self.prev_phi[agent_id] = phi_curr
         r_cone_hold = self.w_cone_hold * self._hold_phi(geom)
         r_cone_pbrs = self.w_cone_pbrs * (self.pbrs_gamma * phi_curr - phi_prev)
 
-        # 7. Positive-only specific energy advantage, gated to the valid envelope:
-        # above the ceiling or below the calibrated-speed floor it must not pay out.
+        # 7. Positive-only specific energy advantage, gated to the valid envelope and
+        # (v2.8) multiplied by a C0 exponential distance decay.
         if float(altitude) <= self.ceil_altitude_m and smooth_speed >= self.speed_thresh_mps:
-            r_energy = self.w_energy * max(0.0, math.tanh(geom["delta_es_m"] / self.energy_scale_m))
+            r_energy = (
+                self.w_energy
+                * max(0.0, math.tanh(geom["delta_es_m"] / self.energy_scale_m))
+                * self._energy_dist_gate(dist_m)
+            )
         else:
             r_energy = 0.0
 
@@ -254,6 +298,15 @@ class CombatAdvReward(BaseRewardFunction):
         r_speed = -self.w_speed * sigmoid((self.speed_thresh_mps - smooth_speed) / 10.0)
         r_ceil = -self.w_ceil * sigmoid((float(altitude) - self.ceil_altitude_m) / 300.0)
 
+        # 11. Linear-ramp PBRS range-closure shaping (zero on the first step of an episode)
+        phi_d = self._phi_d(dist_m)
+        prev_phi_d = self._prev_phi_d.get(agent_id)
+        if prev_phi_d is None:
+            r_close = 0.0
+        else:
+            r_close = self.w_close * (self.close_gamma * phi_d - prev_phi_d)
+        self._prev_phi_d[agent_id] = phi_d
+
         step_terms = (
             r_event,
             r_ramp,
@@ -265,6 +318,7 @@ class CombatAdvReward(BaseRewardFunction):
             r_deck,
             r_speed,
             r_ceil,
+            r_close,
         )
         for ch, val in zip(self.channels, step_terms):
             self.totals[agent_id][ch] += val

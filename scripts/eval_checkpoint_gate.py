@@ -74,7 +74,8 @@ def main():
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--ckpt", default="best.pt")
     parser.add_argument("--scenario", default="1v1/NoWeapon/vsBaseline_p2_adv")
-    parser.add_argument("--gate-mode", default="500k")
+    parser.add_argument("--gate-mode", default="v28")
+    parser.add_argument("--pair-scale", type=int, default=1)
     parser.add_argument("--report-name", default=None)
     parser.add_argument("--acmi", action="store_true")
     parser.add_argument("--acmi-dir", type=Path, default=None)
@@ -115,6 +116,7 @@ def main():
             gate_mode=opts.gate_mode,
             report_name=opts.report_name or f"gate_{ckpt.stem}_report.json",
             extra={"evaluated_checkpoint": opts.ckpt, "evaluated_best_step": step},
+            pair_scale=opts.pair_scale,
         )
         print(json.dumps(report, indent=2), flush=True)
     finally:

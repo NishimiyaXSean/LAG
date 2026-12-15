@@ -199,8 +199,9 @@ class CornerLagPursuit:
         return to_action(ail, ele, rud, thr)
 
 
-def step_probe(env, ctrl, seed, stage, swap, rot, trace=False):
-    env.set_eval_init(seed=seed, swap=swap, stage=stage, rot_deg=rot)
+def step_probe(env, ctrl, seed, stage, swap, rot, trace=False, dh_m=0.0, angle_side=0):
+    env.set_eval_init(seed=seed, swap=swap, stage=stage, rot_deg=rot,
+                      dh_m=float(dh_m), angle_side=int(angle_side))
     env._create_records = False
     obs = env.reset()
     env.clear_eval_init()
@@ -352,11 +353,100 @@ def calib_nz(env):
             (a[-1, 3] - a[0, 3]) / max(1e-6, a[-1, 0]), a[:, 1].max()))
 
 
+def run_asym(env, ctrl, opts):
+    """v2.8 asymmetric B/C probe: 24 episodes = 12 mirrored pairs (6 B + 6 C),
+    10% of pairs from a rear-quarter angular-advantage opening; calibrates U_new and
+    auto-writes the v2.8 dual-protocol gate threshold max(0.005, 0.5 * U_new)."""
+    from envs.JSBSim.envs.singlecombat_adv_env import sample_asym_bc_pairs
+
+    rng = np.random.default_rng(opts.seed_base)
+    specs = sample_asym_bc_pairs(rng, 6, 6)
+    episodes = []
+    for i, sp in enumerate(specs):
+        seed = opts.seed_base + i
+        rot = float(rng.uniform(0.0, 360.0))
+        for direction, swap in (("default", False), ("swapped", True)):
+            rows, info, done = step_probe(env, ctrl, seed, sp["stage"], swap, rot, trace=opts.trace,
+                                          dh_m=sp["dh_m"], angle_side=sp["angle_side"])
+            ep = summarize_episode(rows, info, EPS_LIST)
+            eff_dh = -sp["dh_m"] if swap else sp["dh_m"]
+            eff_ang = -sp["angle_side"] if swap else sp["angle_side"]
+            ep.update({"pair_idx": i, "stage": sp["stage"], "seed": seed, "direction": direction,
+                       "swap": swap, "rot_deg": rot, "dh_cfg_m": float(sp["dh_m"]),
+                       "dh_m": float(eff_dh), "angle_cfg": int(sp["angle_side"]),
+                       "angle_side": int(eff_ang), "done": done})
+            episodes.append(ep)
+            print("[asym %s %s seed=%d dh=%+.0f ang=%+d] dur=%5.1fs tail=%.3f advwin(200)=%d "
+                  "TA min/med/mean=%.0f/%.0f/%.0f TA<60=%.3f AO<30=%.3f crash=%s minV=%.0f d_min=%.0f"
+                  % (sp["stage"], direction, seed, eff_dh, eff_ang, ep["duration_s"],
+                     ep["tail_tracking_ratio"], ep["advantage_win"]["200"],
+                     ep["ta_min_deg"], ep["ta_median"], ep["ta_mean_deg"],
+                     ep["frac_ta_lt_60"], ep["frac_ao_lt_30"], ep["crash_reason"],
+                     ep["min_airspeed_mps"], ep["dist_min_m"]), flush=True)
+
+    def _mt(eps):
+        return float(np.mean([e["tail_tracking_ratio"] for e in eps])) if eps else float("nan")
+
+    by_stage = {s_: [e for e in episodes if e["stage"] == s_] for s_ in ("B", "C")}
+    adv_eps = [e for e in episodes if e["angle_side"] != 0]
+    pos_eps = [e for e in episodes if e["dh_m"] > 0.0 and e["angle_side"] == 0]
+    neg_eps = [e for e in episodes if e["dh_m"] < 0.0 and e["angle_side"] == 0]
+    u_new = _mt(episodes)
+    breakdown = {
+        "stage_b_pm300": {"n_episodes": len(by_stage["B"]), "tail_tracking_ratio_mean": _mt(by_stage["B"]),
+                          "tail_max": float(max(e["tail_tracking_ratio"] for e in by_stage["B"]))},
+        "stage_c_pm800": {"n_episodes": len(by_stage["C"]), "tail_tracking_ratio_mean": _mt(by_stage["C"]),
+                          "tail_max": float(max(e["tail_tracking_ratio"] for e in by_stage["C"]))},
+        "angle_advantage": {"n_episodes": len(adv_eps), "tail_tracking_ratio_mean": _mt(adv_eps)},
+        "ego_energy_advantage_dh_pos": {"n_episodes": len(pos_eps), "tail_tracking_ratio_mean": _mt(pos_eps)},
+        "ego_energy_disadvantage_dh_neg": {"n_episodes": len(neg_eps), "tail_tracking_ratio_mean": _mt(neg_eps)},
+        "overall": {"n_episodes": len(episodes), "tail_tracking_ratio_mean": u_new},
+    }
+    wins = {q: float(np.mean([e["advantage_win"][q] for e in episodes])) for q in ("100", "200", "395.84")}
+    wins_200 = float(np.mean([e["advantage_win"]["200"] for e in episodes]))
+    ds = np.array([e["delta_s_geom"] for e in episodes])
+    thr = max(0.005, 0.5 * u_new)
+    result = {
+        "meta": {
+            "mode": "asym_bc", "scenario": SCENARIO, "opponent": opts.opponent,
+            "n_pairs": len(specs), "episodes_total": len(episodes), "seed_base": opts.seed_base,
+            "distribution": "Stage B dh +-[300,500] m, Stage C dh +-[300,800] m, 10% angle-advantage "
+                            "openings; mirrored default/swapped pairs",
+            "controller": "scripted CornerLagPursuit (same law as probe_day8_beatability.json)",
+        },
+        "u_new": u_new,
+        "u_new_breakdown": breakdown,
+        "gate_tail_threshold": thr,
+        "advantage_win_rate": wins,
+        "advantage_win_rate_eps200_overall": wins_200,
+        "delta_s_geom": {"min": float(ds.min()), "median": float(np.median(ds)),
+                         "mean": float(ds.mean()), "max": float(ds.max())},
+        "episodes": episodes,
+    }
+    opts.out.parent.mkdir(parents=True, exist_ok=True)
+    opts.out.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    try:
+        from scripts.train_p2_adv import save_gate_thresholds
+        save_gate_thresholds({"tail_tracking_ratio_min": thr})
+        print("[gate] tail_tracking_ratio_min -> %.6f (= max(0.005, 0.5*U_new), U_new=%.6f)" % (thr, u_new))
+    except Exception as exc:  # pragma: no cover
+        print("[gate] threshold NOT written: %r" % (exc,))
+    print("U_new = %.6f | B(+-300) %.4f | C(+-800) %.4f | angle-adv %.4f | dh>0 %.4f | dh<0 %.4f | thr %.6f"
+          % (u_new, breakdown["stage_b_pm300"]["tail_tracking_ratio_mean"],
+             breakdown["stage_c_pm800"]["tail_tracking_ratio_mean"],
+             breakdown["angle_advantage"]["tail_tracking_ratio_mean"],
+             breakdown["ego_energy_advantage_dh_pos"]["tail_tracking_ratio_mean"],
+             breakdown["ego_energy_disadvantage_dh_neg"]["tail_tracking_ratio_mean"], thr))
+    print("saved ->", opts.out)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--calib", action="store_true")
     ap.add_argument("--calib-nz", action="store_true")
     ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--asym", action="store_true",
+                    help="v2.8 energy-asymmetric B/C distribution (24 episodes = 12 pairs, 10% angle-advantage openings)")
     ap.add_argument("--gentle", action="store_true",
                     help="opt-in proportional steering variant (supplementary ceiling estimate only)")
     ap.add_argument("--opponent", choices=("pursue", "maneuver"), default="pursue",
@@ -373,10 +463,14 @@ def main():
         # runtime-only swap of the built-in opponent; config files untouched
         env.task.baseline_agent = env.task.load_agent(opts.opponent)
     if opts.out is None:
-        opts.out = ROOT / "scripts/results/p2_adv" / (
-            ("probe_day8_beatability.json" if opts.opponent == "pursue" else "probe_day8_maneuver.json")
-            if not opts.gentle else
-            ("probe_day8_beatability_gentle.json" if opts.opponent == "pursue" else "probe_day8_maneuver_gentle.json"))
+        probe_dir = ROOT / "scripts/results/p2_adv"
+        if opts.asym:
+            opts.out = probe_dir / "probe_day8_asym_pursue.json"
+        else:
+            opts.out = probe_dir / (
+                ("probe_day8_beatability.json" if opts.opponent == "pursue" else "probe_day8_maneuver.json")
+                if not opts.gentle else
+                ("probe_day8_beatability_gentle.json" if opts.opponent == "pursue" else "probe_day8_maneuver_gentle.json"))
     ctrl = CornerLagPursuit()
     ctrl.gentle = bool(opts.gentle)
     try:
@@ -392,6 +486,10 @@ def main():
             rows, info, done = step_probe(env, ctrl, int(sd), stg, bool(int(sw)), 33.0, trace=True)
             ep = summarize_episode(rows, info, EPS_LIST)
             print(json.dumps(ep, indent=2))
+            return
+
+        if opts.asym:
+            run_asym(env, ctrl, opts)
             return
 
         episodes = []

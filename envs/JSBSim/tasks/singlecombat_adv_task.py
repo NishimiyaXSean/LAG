@@ -194,6 +194,9 @@ class SingleCombatAdvTask(SingleCombatTask):
             info["delta_s_geom"] = delta_s
             info["advantage_win"] = adv_win
             info["advantage_draw"] = adv_draw
+            asym = getattr(env, "initial_asym", None) or {}
+            info["init_dh_m"] = float(asym.get("dh_m", 0.0))
+            info["init_angle_side"] = int(asym.get("angle_side", 0))
 
             if bool(getattr(self.config, "log_reward_channels", True)):
                 info["log_reward_channels"] = True

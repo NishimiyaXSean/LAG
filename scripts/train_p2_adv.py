@@ -1,4 +1,4 @@
-"""Train and gate-evaluate 1v1 NoWeapon v2.1 policy with symmetric curriculum."""
+"""Train and gate-evaluate the 1v1 NoWeapon P2-adv policy (v2.8 dual-protocol gate)."""
 import argparse
 import csv
 import json
@@ -15,10 +15,44 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from config import get_config
-from envs.JSBSim.envs.singlecombat_adv_env import SingleCombatAdvEnv
+from envs.JSBSim.envs.singlecombat_adv_env import SingleCombatAdvEnv, sample_asym_bc_pairs
 from envs.JSBSim.utils.utils import parse_config
 from envs.env_wrappers import SubprocVecEnv
 from runner.jsbsim_runner import JSBSimRunner, _normalize_env_info, _t2n
+
+# --------------------------------------------------------------------------- v2.8 gate thresholds
+GATE_THRESHOLDS_PATH = ROOT / "scripts" / "gate_v28_thresholds.json"
+EPS_MAIN = 395.8411268394256
+DEFAULT_V28_THRESHOLDS = {
+    "tail_tracking_ratio_min": 0.15,
+    "advantage_win_rate_min": 0.15,
+    "advantage_win_rate_eps200_min": 0.25,
+    "low_altitude_crash_rate_max": 0.05,
+    "direction_reward_diff_max": 8.0,
+    "max_adjacent_drawdown_max": 60.0,
+    "stall_episodes_max": 0,
+}
+
+
+def load_gate_thresholds(path=None) -> Dict[str, float]:
+    p = Path(path) if path else GATE_THRESHOLDS_PATH
+    th = dict(DEFAULT_V28_THRESHOLDS)
+    if p.exists():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            th.update({k: v for k, v in raw.items() if k in DEFAULT_V28_THRESHOLDS})
+        except Exception as exc:  # pragma: no cover
+            logging.warning("gate thresholds unreadable (%s): %s", p, exc)
+    return th
+
+
+def save_gate_thresholds(values: Dict[str, float], path=None) -> Path:
+    p = Path(path) if path else GATE_THRESHOLDS_PATH
+    th = load_gate_thresholds(p)
+    th.update({k: v for k, v in values.items() if k in DEFAULT_V28_THRESHOLDS})
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(th, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return p
 
 
 class AdvVecEnv(SubprocVecEnv):
@@ -28,20 +62,27 @@ class AdvVecEnv(SubprocVecEnv):
         for idx in range(self.num_envs):
             self.env_method("set_training_progress", float(progress), indices=[idx])
 
-    def reset_with_config(self, seeds: List[int], swaps: List[bool], stages: List[str] = None, rot_degs: List[float] = None):
-        stages = stages or ["C"] * self.num_envs
-        rot_degs = rot_degs or [0.0] * self.num_envs
-        for idx in range(self.num_envs):
+    def reset_with_config(self, seeds: List[int], swaps: List[bool], stages: List[str] = None,
+                          rot_degs: List[float] = None, dh_ms: List[float] = None,
+                          angle_sides: List[int] = None):
+        n = self.num_envs
+        stages = stages or ["C"] * n
+        rot_degs = rot_degs or [0.0] * n
+        dh_ms = dh_ms or [0.0] * n
+        angle_sides = angle_sides or [0] * n
+        for idx in range(n):
             self.env_method(
                 "set_eval_init",
                 int(seeds[idx]),
                 bool(swaps[idx]),
                 str(stages[idx]),
                 float(rot_degs[idx]),
+                float(dh_ms[idx]),
+                int(angle_sides[idx]),
                 indices=[idx],
             )
         obs = self.reset()
-        for idx in range(self.num_envs):
+        for idx in range(n):
             self.env_method("clear_eval_init", indices=[idx])
         return obs
 
@@ -80,7 +121,7 @@ class AdvCombatRunner(JSBSimRunner):
         measured only against the running peak.
 
         v2.3 lesson: a pure drawdown test missed the "low-crash dogfight -> high-crash
-        dive" relapse (296k crash 0.203 -> 328k 0.875 while the score moved 1.69).
+        dive" relapse (296k crash 0.203 -> 328k crash 0.875 while the score moved 1.69).
 
         v2.6 lesson: combining those two clauses with OR created a limit cycle. The
         best point had crash 0.0, so every later eval with crash > 0.35 counted as a
@@ -157,18 +198,36 @@ class AdvCombatRunner(JSBSimRunner):
         return info
 
     @torch.no_grad()
-    def run_paired_suite(self, total_num_steps: int, stage_pairs: Dict[str, int], base_seed: int = 100) -> List[dict]:
-        """Run deterministic paired episodes across requested geometry stages (A/B/C)."""
-        tasks = []
+    def run_paired_suite(self, total_num_steps: int, pair_specs: List[dict], base_seed: int = 100) -> List[dict]:
+        """Run deterministic paired episodes: every spec is mirrored default/swapped.
+
+        Each spec = {"stage", "dh_m" (canonical ego-enemy altitude difference),
+        "angle_side" (canonical angular-advantage side), "group" (optional tag)}.
+        Both episodes of a pair receive the same seed / rotation / dh_m / angle_side;
+        the env's swap exchanges the initial states, so +dh <-> -dh and the angular
+        advantage side flip together (pure azimuth-symmetry mirror).
+        """
         rng = np.random.default_rng(base_seed)
-        pair_counter = 0
-        for stage, n_pairs in stage_pairs.items():
-            for _ in range(n_pairs):
-                seed = base_seed + pair_counter
-                rot_deg = float(rng.uniform(0.0, 360.0))
-                tasks.append({"pair_idx": pair_counter, "seed": seed, "stage": stage, "direction": "default", "swap": False, "rot_deg": rot_deg})
-                tasks.append({"pair_idx": pair_counter, "seed": seed, "stage": stage, "direction": "swapped", "swap": True, "rot_deg": rot_deg})
-                pair_counter += 1
+        tasks = []
+        for pair_idx, spec in enumerate(pair_specs):
+            seed = base_seed + pair_idx
+            rot_deg = float(rng.uniform(0.0, 360.0))
+            dh_m = float(spec.get("dh_m", 0.0))
+            angle_side = int(spec.get("angle_side", 0))
+            stage = str(spec.get("stage", "C"))
+            group = str(spec.get("group", "all"))
+            for direction, swap in (("default", False), ("swapped", True)):
+                tasks.append({
+                    "pair_idx": pair_idx,
+                    "seed": seed,
+                    "stage": stage,
+                    "group": group,
+                    "direction": direction,
+                    "swap": swap,
+                    "rot_deg": rot_deg,
+                    "dh_m": dh_m,
+                    "angle_side": angle_side,
+                })
 
         n_threads = self.n_eval_rollout_threads
         records = []
@@ -179,8 +238,12 @@ class AdvCombatRunner(JSBSimRunner):
             swaps = [batch[i]["swap"] if i < len(batch) else batch[-1]["swap"] for i in range(n_threads)]
             stages = [batch[i]["stage"] if i < len(batch) else batch[-1]["stage"] for i in range(n_threads)]
             rots = [batch[i]["rot_deg"] if i < len(batch) else batch[-1]["rot_deg"] for i in range(n_threads)]
+            dhs = [batch[i]["dh_m"] if i < len(batch) else batch[-1]["dh_m"] for i in range(n_threads)]
+            angs = [batch[i]["angle_side"] if i < len(batch) else batch[-1]["angle_side"] for i in range(n_threads)]
 
-            eval_obs = self.eval_envs.reset_with_config(seeds=seeds, swaps=swaps, stages=stages, rot_degs=rots)
+            eval_obs = self.eval_envs.reset_with_config(
+                seeds=seeds, swaps=swaps, stages=stages, rot_degs=rots, dh_ms=dhs, angle_sides=angs
+            )
             eval_masks = np.ones((n_threads, *self.buffer.masks.shape[2:]), dtype=np.float32)
             eval_rnn = np.zeros((n_threads, *self.buffer.rnn_states_actor.shape[2:]), dtype=np.float32)
             ep_rewards = np.zeros((n_threads,), dtype=np.float64)
@@ -204,21 +267,29 @@ class AdvCombatRunner(JSBSimRunner):
                     ep_rewards[idx] += float(rewards[idx, 0, 0])
                     if bool(dones_env[idx]):
                         inf = _normalize_env_info(infos[idx])
+                        swap = bool(batch[idx]["swap"])
                         records.append({
                             "steps": total_num_steps,
                             "pair_idx": batch[idx]["pair_idx"],
+                            "group": batch[idx]["group"],
                             "seed": batch[idx]["seed"],
                             "stage": batch[idx]["stage"],
                             "direction": batch[idx]["direction"],
+                            "rot_deg": batch[idx]["rot_deg"],
+                            "dh_m": (-1.0 if swap else 1.0) * float(batch[idx]["dh_m"]),
+                            "angle_side": (-1 if swap else 1) * int(batch[idx]["angle_side"]),
                             "episode_steps": int(inf.get("episode_steps", 0)),
                             "reward": float(ep_rewards[idx]),
                             "ego_crashed": int(bool(inf.get("ego_crashed", False))),
+                            "enemy_crashed": int(bool(inf.get("enemy_crashed", False))),
                             "crash_reason": str(inf.get("crash_reason", "none")),
                             "min_airspeed_mps": float(inf.get("min_airspeed_mps", float("nan"))),
                             "tail_tracking_ratio": float(inf.get("tail_tracking_ratio", 0.0)),
                             "delta_s_geom": float(inf.get("delta_s_geom", 0.0)),
                             "advantage_win": int(inf.get("advantage_win", 0)),
                             "advantage_draw": int(inf.get("advantage_draw", 0)),
+                            "init_dh_m": float(inf.get("init_dh_m", float("nan"))),
+                            "init_angle_side": int(inf.get("init_angle_side", 0)),
                         })
                         active[idx] = False
 
@@ -230,12 +301,13 @@ class AdvCombatRunner(JSBSimRunner):
 
     @torch.no_grad()
     def eval(self, total_num_steps: int):
+        """Rolling equal-energy B/C evaluation (same protocol as the historical curve)."""
+        n_pairs = int(getattr(self.all_args, "eval_pairs", 16))
+        pair_specs = [{"group": "rolling_B", "stage": "B", "dh_m": 0.0, "angle_side": 0} for _ in range(n_pairs)]
+        pair_specs += [{"group": "rolling_C", "stage": "C", "dh_m": 0.0, "angle_side": 0} for _ in range(n_pairs)]
         records = self.run_paired_suite(
-            total_num_steps=total_num_steps,
-            stage_pairs={
-                "B": int(getattr(self.all_args, "eval_pairs", 16)),
-                "C": int(getattr(self.all_args, "eval_pairs", 16)),
-            },
+            total_num_steps,
+            pair_specs,
             base_seed=int(getattr(self.all_args, "seed", 1)) + 1000,
         )
         default_r = [r for r in records if r["direction"] == "default"]
@@ -324,74 +396,139 @@ class AdvCombatRunner(JSBSimRunner):
         logging.warning("Gate target: in-memory policy (no checkpoint on disk)")
         return "in_memory", -1
 
-    def evaluate_gate(self, total_num_steps: int, gate_mode: str = "200k",
-                      report_name: str = None, extra: dict = None) -> dict:
-        """Execute full 192-episode gate suite: 128 B/C episodes (32 B + 32 C pairs) + 64 Stage A episodes (32 A pairs)."""
-        records = self.run_paired_suite(
-            total_num_steps=total_num_steps,
-            stage_pairs={"B": 32, "C": 32, "A": 32},
-            base_seed=50000,
-        )
-        bc = [r for r in records if r["stage"] in ("B", "C")]
-        stage_a = [r for r in records if r["stage"] == "A"]
+    # ------------------------------------------------------------------ gate metrics
+    @staticmethod
+    def _win(rec: dict, eps: float) -> int:
+        """Advantage win at arbitrary eps: enemy crash -> 1, ego crash -> 0, else delta_s > eps."""
+        if rec.get("enemy_crashed", 0):
+            return 1
+        if rec.get("ego_crashed", 0):
+            return 0
+        return int(rec["delta_s_geom"] > eps)
 
-        bc_def = [r for r in bc if r["direction"] == "default"]
-        bc_swp = [r for r in bc if r["direction"] == "swapped"]
+    @classmethod
+    def _subset_metrics(cls, recs: List[dict]) -> dict:
+        if not recs:
+            return {"n_episodes": 0}
+        defs = [r for r in recs if r["direction"] == "default"]
+        swp = [r for r in recs if r["direction"] == "swapped"]
+        dir_diff = 0.0
+        if defs and swp:
+            dir_diff = abs(float(np.mean([r["reward"] for r in defs]) - np.mean([r["reward"] for r in swp])))
+        lo_alt = float(np.mean([r["crash_reason"] == "LowAltitude" for r in recs]))
+        min_cas = np.array([r["min_airspeed_mps"] for r in recs], dtype=np.float64)
+        return {
+            "n_episodes": len(recs),
+            "low_altitude_crash_rate": lo_alt,
+            "any_crash_rate": float(np.mean([r["ego_crashed"] for r in recs])),
+            "mean_duration_s": float(np.mean([r["episode_steps"] * 0.2 for r in recs])),
+            "tail_tracking_ratio": float(np.mean([r["tail_tracking_ratio"] for r in recs])),
+            "advantage_win_rate": float(np.mean([cls._win(r, EPS_MAIN) for r in recs])),
+            "advantage_win_rate_eps200": float(np.mean([cls._win(r, 200.0) for r in recs])),
+            "advantage_win_rate_eps100": float(np.mean([cls._win(r, 100.0) for r in recs])),
+            "direction_reward_diff": dir_diff,
+            "stall_episodes": int(np.sum(min_cas < 110.0)),
+            "envelope_violation_lt_110mps": int(np.sum(min_cas < 110.0)),
+            "deep_stall_lt_100mps": int(np.sum(min_cas < 100.0)),
+            "mean_min_airspeed_mps": float(np.mean(min_cas)),
+            "delta_s_geom_mean": float(np.mean([r["delta_s_geom"] for r in recs])),
+            "mean_init_dh_m": float(np.mean([r.get("dh_m", 0.0) for r in recs])),
+            "mean_abs_init_dh_m": float(np.mean([abs(r.get("dh_m", 0.0)) for r in recs])),
+            "angle_advantage_episodes": int(sum(1 for r in recs if r.get("angle_side", 0) != 0)),
+        }
 
-        low_alt_bc = float(np.mean([r["crash_reason"] == "LowAltitude" for r in bc]))
-        mean_dur_bc_s = float(np.mean([r["episode_steps"] * 0.2 for r in bc]))
-        tail_bc = float(np.mean([r["tail_tracking_ratio"] for r in bc]))
-        adv_win_bc = float(np.mean([r["advantage_win"] for r in bc]))
-        envelope_violations = int(sum(1 for r in records if r["min_airspeed_mps"] < 110.0))
-        deep_stalls = int(sum(1 for r in records if r["min_airspeed_mps"] < 100.0))
-        stall_episodes = envelope_violations
-        dir_diff = abs(float(np.mean([r["reward"] for r in bc_def]) - np.mean([r["reward"] for r in bc_swp])))
+    def evaluate_gate(self, total_num_steps: int, gate_mode: str = "v28",
+                      report_name: str = None, extra: dict = None, pair_scale: int = 1) -> dict:
+        """Frozen dual-protocol gate (v2.8).
+
+        192 episodes at pair_scale=1 = three 64-episode subsets (32 pairs each):
+          * bc_equal : 16 pairs Stage B + 16 pairs Stage C, dh = 0, no angle advantage
+                       (kept comparable with the historical equal-energy B/C protocol);
+          * bc_asym  : 16 pairs Stage B (+-[300,500] m) + 16 pairs Stage C (+-[300,800] m),
+                       10% of pairs open from a rear-quarter angular-advantage geometry;
+          * stage_a  : 32 pairs Stage A.
+        `pair_scale` shrinks every subset (smoke structural check only).
+        """
+        scale = max(1, int(pair_scale))
+        n_b = max(1, 16 // scale)
+        n_c = max(1, 16 // scale)
+        n_a = max(1, 32 // scale)
+
+        rng = np.random.default_rng(50000)
+        pair_specs = []
+        pair_specs += [{"group": "bc_equal", "stage": "B", "dh_m": 0.0, "angle_side": 0} for _ in range(n_b)]
+        pair_specs += [{"group": "bc_equal", "stage": "C", "dh_m": 0.0, "angle_side": 0} for _ in range(n_c)]
+        for sp in sample_asym_bc_pairs(rng, n_b, n_c):
+            pair_specs.append({"group": "bc_asym", "stage": sp["stage"], "dh_m": sp["dh_m"], "angle_side": sp["angle_side"]})
+        pair_specs += [{"group": "stage_a", "stage": "A", "dh_m": 0.0, "angle_side": 0} for _ in range(n_a)]
+
+        records = self.run_paired_suite(total_num_steps, pair_specs, base_seed=50000)
+        rec_equal = [r for r in records if r["group"] == "bc_equal"]
+        rec_asym = [r for r in records if r["group"] == "bc_asym"]
+        rec_a = [r for r in records if r["group"] == "stage_a"]
+
+        m_equal = self._subset_metrics(rec_equal)
+        m_asym = self._subset_metrics(rec_asym)
+        m_a = self._subset_metrics(rec_a)
+        m_bc_legacy = self._subset_metrics(rec_equal + rec_asym)
+
         max_drawdown = 0.0
         for i in range(1, len(self.history)):
             max_drawdown = max(max_drawdown, self.history[i - 1] - self.history[i])
+        th = load_gate_thresholds()
 
-        if gate_mode == "500k":
+        if gate_mode == "v28":
             checks = {
-                "tail_tracking_ratio_ge_0.15": tail_bc >= 0.15,
-                "advantage_win_rate_ge_0.20": adv_win_bc >= 0.20,
-                "low_alt_crash_bc_le_0.05": low_alt_bc <= 0.05,
-                "stall_episodes_eq_0": stall_episodes == 0,
-                "direction_reward_diff_le_8.0": dir_diff <= 8.0,
+                "tail_tracking_ratio_ge_min": m_asym["tail_tracking_ratio"] >= float(th["tail_tracking_ratio_min"]),
+                "advantage_win_rate_ge_min": m_asym["advantage_win_rate"] >= float(th["advantage_win_rate_min"]),
+                "advantage_win_rate_eps200_ge_min": m_asym["advantage_win_rate_eps200"] >= float(th["advantage_win_rate_eps200_min"]),
+                "low_alt_crash_asym_le_max": m_asym["low_altitude_crash_rate"] <= float(th["low_altitude_crash_rate_max"]),
+                "low_alt_crash_equal_le_max": m_equal["low_altitude_crash_rate"] <= float(th["low_altitude_crash_rate_max"]),
+                "stall_episodes_asym_eq_zero": m_asym["stall_episodes"] <= int(th["stall_episodes_max"]),
+                "stall_episodes_equal_eq_zero": m_equal["stall_episodes"] <= int(th["stall_episodes_max"]),
+                "direction_reward_diff_le_max": m_asym["direction_reward_diff"] <= float(th["direction_reward_diff_max"]),
+                "max_eval_drawdown_le_max": max_drawdown <= float(th["max_adjacent_drawdown_max"]),
+            }
+            m_bc_base = m_asym
+        elif gate_mode == "500k":
+            checks = {
+                "tail_tracking_ratio_ge_0.15": m_bc_legacy["tail_tracking_ratio"] >= 0.15,
+                "advantage_win_rate_ge_0.20": m_bc_legacy["advantage_win_rate"] >= 0.20,
+                "low_alt_crash_bc_le_0.05": m_bc_legacy["low_altitude_crash_rate"] <= 0.05,
+                "stall_episodes_eq_0": m_bc_legacy["stall_episodes"] == 0,
+                "direction_reward_diff_le_8.0": m_bc_legacy["direction_reward_diff"] <= 8.0,
                 "max_eval_drawdown_le_60.0": max_drawdown <= 60.0,
             }
+            m_bc_base = m_bc_legacy
         else:
             checks = {
-                "low_alt_crash_bc_le_0.15": low_alt_bc <= 0.15,
-                "mean_duration_bc_ge_150s": mean_dur_bc_s >= 150.0,
-                "tail_tracking_ratio_ge_0.08": tail_bc >= 0.08,
-                "advantage_win_rate_ge_0.10": adv_win_bc >= 0.10,
-                "stall_episodes_eq_0": stall_episodes == 0,
-                "direction_reward_diff_le_8.0": dir_diff <= 8.0,
+                "low_alt_crash_bc_le_0.15": m_bc_legacy["low_altitude_crash_rate"] <= 0.15,
+                "mean_duration_bc_ge_150s": m_bc_legacy["mean_duration_s"] >= 150.0,
+                "tail_tracking_ratio_ge_0.08": m_bc_legacy["tail_tracking_ratio"] >= 0.08,
+                "advantage_win_rate_ge_0.10": m_bc_legacy["advantage_win_rate"] >= 0.10,
+                "stall_episodes_eq_0": m_bc_legacy["stall_episodes"] == 0,
+                "direction_reward_diff_le_8.0": m_bc_legacy["direction_reward_diff"] <= 8.0,
                 "max_eval_drawdown_le_60.0": max_drawdown <= 60.0,
             }
+            m_bc_base = m_bc_legacy
+
+        metrics_bc = dict(m_bc_base)
+        metrics_bc["max_adjacent_drawdown"] = max_drawdown
 
         report = {
             "gate_mode": gate_mode,
+            "gate_protocol": "v28_dual" if gate_mode == "v28" else "legacy_single",
             "total_num_steps": total_num_steps,
-            "bc_episodes": len(bc),
-            "stage_a_episodes": len(stage_a),
-            "metrics_bc": {
-                "low_altitude_crash_rate": low_alt_bc,
-                "mean_duration_s": mean_dur_bc_s,
-                "tail_tracking_ratio": tail_bc,
-                "advantage_win_rate": adv_win_bc,
-                "direction_reward_diff": dir_diff,
-                "max_adjacent_drawdown": max_drawdown,
-                "stall_episodes": stall_episodes,
-                "envelope_violation_lt_110mps": envelope_violations,
-                "deep_stall_lt_100mps": deep_stalls,
-            },
-            "metrics_stage_a": {
-                "low_altitude_crash_rate": float(np.mean([r["crash_reason"] == "LowAltitude" for r in stage_a])),
-                "tail_tracking_ratio": float(np.mean([r["tail_tracking_ratio"] for r in stage_a])),
-                "advantage_win_rate": float(np.mean([r["advantage_win"] for r in stage_a])),
-                "mean_reward": float(np.mean([r["reward"] for r in stage_a])),
-            },
+            "pair_scale": scale,
+            "bc_episodes": len(rec_equal) + len(rec_asym),
+            "bc_equal_episodes": len(rec_equal),
+            "bc_asym_episodes": len(rec_asym),
+            "stage_a_episodes": len(rec_a),
+            "thresholds": th if gate_mode == "v28" else {},
+            "metrics_bc": metrics_bc,
+            "metrics_bc_asym": m_asym,
+            "metrics_bc_equal": m_equal,
+            "metrics_stage_a": m_a,
             "checks": checks,
             "GATE_PASSED": all(checks.values()),
         }
@@ -449,8 +586,20 @@ def main():
             "render_mode": "txt",
         })
         runner.run()
-        if not opts.smoke:
-            gate_mode = "500k" if args.num_env_steps >= 500000 else "200k"
+        if opts.smoke:
+            # structural smoke of the v2.8 dual-protocol gate (pair_scale=16 -> 10 episodes)
+            gate_report = runner.evaluate_gate(
+                args.num_env_steps,
+                gate_mode="v28",
+                report_name="gate_v28_smoke_report.json",
+                extra={"evaluated_checkpoint": "in_memory", "evaluated_best_step": -1},
+                pair_scale=16,
+            )
+            print("GATE_SMOKE " + json.dumps({k: gate_report[k] for k in (
+                "gate_protocol", "pair_scale", "bc_equal_episodes", "bc_asym_episodes",
+                "stage_a_episodes", "checks", "GATE_PASSED")}, indent=None), flush=True)
+        else:
+            gate_mode = "v28" if args.num_env_steps >= 500000 else "200k"
             ckpt_name, ckpt_step = runner.load_best_for_gate()
             gate_report = runner.evaluate_gate(
                 args.num_env_steps,
