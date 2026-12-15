@@ -76,6 +76,7 @@ class CornerLagPursuit:
         self.nz_f = 1.0
         self.z_int = 0.0
         self._last_ele = 0.0
+        self.gentle = False
 
     def reset(self, env):
         self.psi_opp_prev = None
@@ -148,7 +149,10 @@ class CornerLagPursuit:
         d_tgt = p_xy - s["ep"][:2]
         psi_des = math.atan2(d_tgt[1], d_tgt[0])
         err = wrap(psi_des - s["psi"])
-        turn_demand = sat(abs(err) / math.radians(10.0), 0.0, 1.0)
+        if self.gentle:
+            turn_demand = sat(abs(err) / math.radians(35.0), 0.0, 1.0)
+        else:
+            turn_demand = sat(abs(err) / math.radians(10.0), 0.0, 1.0)
 
         v = s["v"]
         if v < self.v_min:
@@ -175,12 +179,18 @@ class CornerLagPursuit:
         # bank-to-hold-altitude: desired vertical lift ~1g, corrected by both the
         # feed-forward bank acos(v_des/nz) and a direct vertical-g error term
         # desired vertical lift: above target -> <1g (more bank), below -> >1g
-        v_des = float(np.clip(1.0 + 0.006 * h_err - 0.08 * vz, 0.35, 1.25))
+        if self.gentle:
+            v_des = float(np.clip(1.0 + 0.002 * h_err - 0.04 * vz, 0.55, 1.20))
+        else:
+            v_des = float(np.clip(1.0 + 0.006 * h_err - 0.08 * vz, 0.35, 1.25))
         # integral trim: climbing -> more bank (less vertical lift), high -> more bank
         self.z_int = float(np.clip(self.z_int + DT * (0.006 * vz - 0.0005 * h_err), -0.5, 0.5))
         phi_mag = math.acos(min(1.0, v_des / max(1.02, self.nz_f))) + self.z_int
         phi_mag = float(np.clip(phi_mag, 0.0, 1.48))
-        phi_cmd = side * phi_mag * (1.0 if turn_demand > 0.02 else 0.0)
+        if self.gentle:
+            phi_cmd = side * phi_mag * turn_demand
+        else:
+            phi_cmd = side * phi_mag * (1.0 if turn_demand > 0.02 else 0.0)
         ail = sat(0.8 * (phi_cmd - s["roll"]) - 0.04 * s["p"])
         rud = 0.0
         thr = 0.9 if v < self.v_target + 15.0 else 0.4
@@ -346,7 +356,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--calib", action="store_true")
     ap.add_argument("--calib-nz", action="store_true")
-    ap.add_argument("--out", type=Path, default=ROOT / "scripts/results/p2_adv/probe_day8_beatability.json")
+    ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--gentle", action="store_true",
+                    help="opt-in proportional steering variant (supplementary ceiling estimate only)")
+    ap.add_argument("--opponent", choices=("pursue", "maneuver"), default="pursue",
+                    help="built-in baseline opponent (read-only swap of task.baseline_agent)")
     ap.add_argument("--seed-base", type=int, default=60000)
     ap.add_argument("--episodes-per-stage", type=int, default=8)
     ap.add_argument("--dump-trace", type=Path, default=None)
@@ -355,7 +369,16 @@ def main():
     opts = ap.parse_args()
 
     env = SingleCombatAdvEnv(SCENARIO)
+    if opts.opponent != "pursue":
+        # runtime-only swap of the built-in opponent; config files untouched
+        env.task.baseline_agent = env.task.load_agent(opts.opponent)
+    if opts.out is None:
+        opts.out = ROOT / "scripts/results/p2_adv" / (
+            ("probe_day8_beatability.json" if opts.opponent == "pursue" else "probe_day8_maneuver.json")
+            if not opts.gentle else
+            ("probe_day8_beatability_gentle.json" if opts.opponent == "pursue" else "probe_day8_maneuver_gentle.json"))
     ctrl = CornerLagPursuit()
+    ctrl.gentle = bool(opts.gentle)
     try:
         if opts.calib:
             calib(env)
@@ -457,7 +480,8 @@ def main():
         bcs = [e for e in episodes if e["stage"] in ("B", "C")]
         result = {
             "meta": {
-                "scenario": SCENARIO, "stages": {"A": "8 episodes", "B": "8 episodes", "C": "8 episodes"},
+                "scenario": SCENARIO, "opponent": opts.opponent,
+                "stages": {"A": "8 episodes", "B": "8 episodes", "C": "8 episodes"},
                 "episodes_total": len(episodes),
                 "seed_base": opts.seed_base,
                 "controller": "scripted CornerLagPursuit (corner speed ~200 m/s, 8.5G target, "
