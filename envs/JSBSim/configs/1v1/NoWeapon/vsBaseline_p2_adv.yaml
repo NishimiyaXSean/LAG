@@ -66,7 +66,7 @@ align_gate_len_m: 1500.0
 energy_gate_knee_m: 2000.0
 energy_gate_len_m: 1000.0
 w_close: 0.05
-close_gamma: 0.99
+close_gamma: 1.0  # undiscounted PBRS: r_close = w*(Phi_t - Phi_{t-1}), exact 0 at constant range
 
 deck_mode: kinetic
 deck_base_altitude_m: 2850.0

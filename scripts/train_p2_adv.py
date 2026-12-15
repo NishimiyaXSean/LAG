@@ -515,6 +515,11 @@ class AdvCombatRunner(JSBSimRunner):
         metrics_bc = dict(m_bc_base)
         metrics_bc["max_adjacent_drawdown"] = max_drawdown
 
+        diagnostics = {
+            # non-blocking auxiliary observation tier (50x the classical-witness bound)
+            "tail_tracking_strong_ge_0.03": bool(m_asym["tail_tracking_ratio"] >= 0.03),
+            "tail_tracking_strong_threshold": 0.03,
+        }
         report = {
             "gate_mode": gate_mode,
             "gate_protocol": "v28_dual" if gate_mode == "v28" else "legacy_single",
@@ -529,6 +534,7 @@ class AdvCombatRunner(JSBSimRunner):
             "metrics_bc_asym": m_asym,
             "metrics_bc_equal": m_equal,
             "metrics_stage_a": m_a,
+            "diagnostics": diagnostics,
             "checks": checks,
             "GATE_PASSED": all(checks.values()),
         }

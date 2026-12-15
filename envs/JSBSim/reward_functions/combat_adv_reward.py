@@ -30,7 +30,10 @@ class CombatAdvReward(BaseRewardFunction):
      11. ep_r_close     : potential-based linear-ramp range-closure shaping
                           Phi_d(d) = clip((5000 - d)/(5000 - 1200), 0, 1),
                           r_close = w_close * (gamma * Phi_d(d_t) - Phi_d(d_{t-1})),
-                          zero on the first step of an episode (w_close = 0.05).
+                          zero on the first step of an episode (w_close = 0.05). With the
+                          frozen v2.8 config gamma = 1.0 (undiscounted PBRS: exact
+                          Phi_t - Phi_{t-1}, strictly positive for any closure, exact 0
+                          at constant range, zero net over any closed range excursion).
     """
 
     channels = (

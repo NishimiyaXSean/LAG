@@ -292,48 +292,44 @@ class TestP2AdvGeometryAndReward(unittest.TestCase):
                 out.append(r2.totals["A0100"]["ep_r_close"])
             return np.array(out)
 
+        # Frozen v2.8 config: close_gamma = 1.0 (undiscounted PBRS, exact Phi_t - Phi_{t-1})
+        self.assertAlmostEqual(rew.close_gamma, 1.0, places=12)
+
         # 2. First step of an episode is exactly zero.
-        #    Fast closure (200 m/s = 40 m/step): every step after the first is positive
-        #    (with gamma=0.99 the per-step PBRS reward needs dPhi > (1/gamma-1)*Phi, i.e.
-        #     >~100-180 m/s closure, to outweigh the gamma-discount term).
+        #    With gamma = 1.0 ANY positive closure is strictly positive per step.
         closing = _seq([2900.0 - 40.0 * i for i in range(11)])
         self.assertEqual(closing[0], 0.0)
-        self.assertTrue(np.all(closing[1:] > 0.0))
-        self.assertGreater(float(closing.sum()), 0.0)
+        closing_step = np.diff(closing)
+        self.assertTrue(np.all(closing_step > 0.0))
+        self.assertGreater(float(closing[-1]), 0.0)
 
-        # 2b. Typical slow pursuit closure (20 m/s = 4 m/step): the gamma-discount term
-        #     dominates, per-step r_close is slightly negative and must equal the
-        #     analytic formula (documented limitation of gamma=0.99, reported to PI).
+        # 2b. Typical slow pursuit closure (20 m/s = 4 m/step) is positive as well and
+        #     equals exactly w_close * (phi(d_t) - phi(d_{t-1})).
         slow = _seq([2500.0 - 4.0 * i for i in range(11)])
         self.assertEqual(slow[0], 0.0)
-        self.assertTrue(np.all(slow[1:] < 0.0))
+        slow_step = np.diff(slow)
+        self.assertTrue(np.all(slow_step > 0.0))
         self.assertAlmostEqual(
-            float(slow[1]),
-            rew.w_close * (rew.close_gamma * rew._phi_d(2500.0 - 4.0) - rew._phi_d(2500.0)),
+            float(slow_step[0]),
+            rew.w_close * (rew._phi_d(2500.0 - 4.0) - rew._phi_d(2500.0)),
             places=12)
 
-        # 3. Receding -> negative every step after the first
+        # 3. Receding -> strictly negative every step after the first
         receding = _seq([1500.0 + 40.0 * i for i in range(11)])
         self.assertEqual(receding[0], 0.0)
-        self.assertTrue(np.all(receding[1:] < 0.0))
+        self.assertTrue(np.all(np.diff(receding) < 0.0))
 
-        # 4. Constant-distance orbit: no positive step; only the (1-gamma) discount
-        #    remainder remains: r = -w*(1-gamma)*phi_d (|step| < 5e-4 -> ~0)
+        # 4. Constant-distance orbit: EXACTLY 0.0 every step (gamma = 1.0)
         const = _seq([1800.0] * 21)          # cumulative totals along the episode
         self.assertEqual(const[0], 0.0)
-        self.assertTrue(np.all(const[1:] <= 0.0))
-        const_step = np.diff(const)           # per-step increments (steps 1..20)
-        self.assertLess(float(np.max(np.abs(const_step))), 5e-4)
-        self.assertLess(float(abs(const[-1])), 0.01)
-        self.assertAlmostEqual(
-            float(const_step[0]), -rew.w_close * (1.0 - rew.close_gamma) * rew._phi_d(1800.0), places=12)
+        self.assertTrue(np.all(np.diff(const) == 0.0))
+        self.assertEqual(float(const[-1]), 0.0)
 
-        # 5. Overshoot-and-return loop (200 m/step): never profitable (net <= 0, bounded
-        #    by the gamma-discount remainder)
+        # 5. Overshoot-and-return loop (200 m/step) back to the same range: exact net 0
+        #    (telescoping Phi differences; overshoot never pays)
         loop = _seq([2600.0, 2400.0, 2200.0, 2000.0, 1800.0, 1600.0, 1400.0, 1200.0,
                      1400.0, 1600.0, 1800.0, 2000.0, 2200.0, 2400.0, 2600.0])
-        self.assertLessEqual(float(loop[-1]), 0.0)
-        self.assertLess(float(abs(loop[-1])), 0.05)
+        self.assertAlmostEqual(float(loop[-1]), 0.0, places=12)
 
     def test_v28_corridor_budget_table(self):
         """Single-step magnitude budget inside the 1200-3000 m corridor:
@@ -351,7 +347,11 @@ class TestP2AdvGeometryAndReward(unittest.TestCase):
             self.assertGreater(r_align, 0.0)
             self.assertGreater(r_hold, 0.0)
             if d > 1200.0:
+                # gamma = 1.0: both slow and fast closure are strictly positive
+                self.assertGreater(r_close_slow, 0.0)
                 self.assertGreater(r_close_fast, 0.0)
+            else:
+                self.assertAlmostEqual(r_close_fast, 0.0, places=12)  # Phi saturated at 1200 m
             print("  %5.0f  %5.3f | %13.6f | %13.6f | %7.6f | %11.6f | %9.6f" % (
                 d, rew._phi_d(d), r_close_slow, r_close_fast, r_align, r_hold,
                 r_close_fast + r_align + r_hold))
