@@ -80,6 +80,10 @@ def main():
     parser.add_argument("--acmi", action="store_true")
     parser.add_argument("--acmi-dir", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--max-throttle", type=float, default=None,
+                        help="override pursuer throttle cap (0.72 Mil-Pursue default from yaml, 0.90 legacy AB)")
+    parser.add_argument("--compat-actor", action="store_true",
+                        help="pad a legacy 15-dim actor to the 17-dim obs space (Day-1 baseline checkpoints)")
     opts = parser.parse_args()
 
     run_dir = opts.run_dir.resolve()
@@ -95,6 +99,8 @@ def main():
     def make_env(rank):
         def _init():
             env = SingleCombatAdvEnv(opts.scenario)
+            if opts.max_throttle is not None:
+                env.set_opponent("pursue", max_throttle=float(opts.max_throttle))
             env.seed(args.seed + 1000 * rank)
             return env
         return _init
@@ -110,7 +116,14 @@ def main():
             "run_dir": run_dir,
             "render_mode": "txt",
         })
-        step = runner.load_checkpoint_into_policy(ckpt)
+        if opts.compat_actor:
+            from scripts.probe_day5_compat import load_compatible_actor
+            padded = load_compatible_actor(runner.policy, ckpt)
+            runner.policy.prep_rollout()
+            print("compat-actor padding:", padded, flush=True)
+            step = -1
+        else:
+            step = runner.load_checkpoint_into_policy(ckpt)
         report = runner.evaluate_gate(
             step if step >= 0 else 0,
             gate_mode=opts.gate_mode,

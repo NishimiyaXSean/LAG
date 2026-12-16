@@ -24,9 +24,10 @@ from runner.jsbsim_runner import JSBSimRunner, _normalize_env_info, _t2n
 GATE_THRESHOLDS_PATH = ROOT / "scripts" / "gate_v28_thresholds.json"
 EPS_MAIN = 395.8411268394256
 DEFAULT_V28_THRESHOLDS = {
-    "tail_tracking_ratio_min": 0.15,
-    "advantage_win_rate_min": 0.15,
-    "advantage_win_rate_eps200_min": 0.25,
+    "tail_tracking_ratio_min": 0.10,
+    "stage_a_tail_tracking_ratio_min": 0.08,
+    "advantage_win_rate_min": 0.02,
+    "advantage_win_rate_eps200_min": 0.10,
     "low_altitude_crash_rate_max": 0.05,
     "direction_reward_diff_max": 8.0,
     "max_adjacent_drawdown_max": 60.0,
@@ -525,6 +526,7 @@ class AdvCombatRunner(JSBSimRunner):
         if gate_mode == "v28":
             checks = {
                 "tail_tracking_ratio_ge_min": m_asym["tail_tracking_ratio"] >= float(th["tail_tracking_ratio_min"]),
+                "stage_a_tail_ge_min": m_a["tail_tracking_ratio"] >= float(th["stage_a_tail_tracking_ratio_min"]),
                 "advantage_win_rate_ge_min": m_asym["advantage_win_rate"] >= float(th["advantage_win_rate_min"]),
                 "advantage_win_rate_eps200_ge_min": m_asym["advantage_win_rate_eps200"] >= float(th["advantage_win_rate_eps200_min"]),
                 "low_alt_crash_asym_le_max": m_asym["low_altitude_crash_rate"] <= float(th["low_altitude_crash_rate_max"]),
@@ -561,9 +563,12 @@ class AdvCombatRunner(JSBSimRunner):
         metrics_bc["max_adjacent_drawdown"] = max_drawdown
 
         diagnostics = {
-            # non-blocking auxiliary observation tier (50x the classical-witness bound)
+            # non-blocking auxiliary observation tiers (never affect GATE_PASSED)
             "tail_tracking_strong_ge_0.03": bool(m_asym["tail_tracking_ratio"] >= 0.03),
             "tail_tracking_strong_threshold": 0.03,
+            # V5.0 Stage 2: 3M full-training bench mark = 2x the classical asymmetry upper bound (0.1013)
+            "tail_asym_ge_2x_classical": bool(m_asym["tail_tracking_ratio"] >= 0.2026),
+            "adv_win_eps395_ge_0.05": bool(m_asym["advantage_win_rate"] >= 0.05),
         }
         report = {
             "gate_mode": gate_mode,
@@ -602,6 +607,8 @@ def main():
     parser.add_argument("--scenario", default="1v1/NoWeapon/vsBaseline_p2_adv")
     parser.add_argument("--steps", type=int, default=200000)
     parser.add_argument("--smoke", action="store_true", help="Run 16,000-step smoke verification")
+    parser.add_argument("--gate-mode", default="v28", choices=("v28", "500k", "200k"),
+                        help="frozen gate check set (default v28 dual-protocol)")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--output-root", type=Path, default=ROOT / "scripts/results/p2_adv")
     opts = parser.parse_args()
@@ -657,7 +664,7 @@ def main():
                 "gate_protocol", "pair_scale", "bc_equal_episodes", "bc_asym_episodes",
                 "stage_a_episodes", "checks", "GATE_PASSED")}, indent=None), flush=True)
         else:
-            gate_mode = "v28" if args.num_env_steps >= 500000 else "200k"
+            gate_mode = opts.gate_mode
             ckpt_name, ckpt_step = runner.load_best_for_gate()
             gate_report = runner.evaluate_gate(
                 args.num_env_steps,

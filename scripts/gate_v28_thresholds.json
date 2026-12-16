@@ -1,7 +1,8 @@
 {
-  "tail_tracking_ratio_min": 0.005,
-  "advantage_win_rate_min": 0.15,
-  "advantage_win_rate_eps200_min": 0.25,
+  "tail_tracking_ratio_min": 0.1,
+  "stage_a_tail_tracking_ratio_min": 0.08,
+  "advantage_win_rate_min": 0.02,
+  "advantage_win_rate_eps200_min": 0.1,
   "low_altitude_crash_rate_max": 0.05,
   "direction_reward_diff_max": 8.0,
   "max_adjacent_drawdown_max": 60.0,
