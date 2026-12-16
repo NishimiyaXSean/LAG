@@ -82,6 +82,8 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--max-throttle", type=float, default=None,
                         help="override pursuer throttle cap (0.72 Mil-Pursue default from yaml, 0.90 legacy AB)")
+    parser.add_argument("--eval-threads", type=int, default=None,
+                        help="override n_eval_rollout_threads for standalone batch evaluation")
     parser.add_argument("--compat-actor", action="store_true",
                         help="pad a legacy 15-dim actor to the 17-dim obs space (Day-1 baseline checkpoints)")
     opts = parser.parse_args()
@@ -93,6 +95,8 @@ def main():
 
     torch.set_num_threads(1)
     args = build_args(opts.scenario, opts.seed)
+    if opts.eval_threads is not None:
+        args.n_eval_rollout_threads = int(opts.eval_threads)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
