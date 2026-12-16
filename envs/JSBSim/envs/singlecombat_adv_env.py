@@ -87,6 +87,18 @@ class SingleCombatAdvEnv(SingleCombatEnv):
     def clear_eval_init(self):
         self._eval_override = None
 
+    def set_opponent(self, name: str = None, max_throttle: float = None):
+        """(Re)build the built-in baseline opponent (read-only probe / eval helper).
+
+        name defaults to config.baseline_type; max_throttle overrides the configured
+        pursue_max_throttle (0.72 = military-power Mil-Pursue, 0.90 = legacy AB-Pursue).
+        Config files are never modified by this call.
+        """
+        name = name or str(getattr(self.config, "baseline_type", "pursue"))
+        agent = self.task.load_agent(name, max_throttle=max_throttle)
+        self.task.baseline_agent = agent
+        return agent
+
     def _sample_stage(self) -> str:
         mode = getattr(self.config, "curriculum_mode", "3stage")
         if mode != "3stage":

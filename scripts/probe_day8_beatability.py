@@ -272,6 +272,8 @@ def summarize_episode(rows, info, eps):
         "opp_nz_mean": float(nz_o.mean()), "opp_nz_p95": float(np.percentile(nz_o, 95)),
         "opp_nz_max": float(nz_o.max()),
         "opp_vc_min": float(vc_o.min()), "opp_vc_mean": float(vc_o.mean()),
+        "opp_dv_max_mps": float(vo.max() - vo.min()),
+        "opp_dv_from_start_mps": float(vo[0] - vo.min()),
         "alt_min": float(h.min()), "alt_max": float(h.max()), "alt_mean": float(h.mean()),
     }
 
@@ -440,11 +442,124 @@ def run_asym(env, ctrl, opts):
     print("saved ->", opts.out)
 
 
+def run_mil(env, ctrl, opts):
+    """v2.8 route B probe: Script-Geom vs Mil-Pursue (max_throttle = 0.72).
+
+    24 episodes = 12 mirrored pairs:
+      4 pairs equal-energy B/C (2 B + 2 C),
+      4 pairs asymmetric B/C (sample_asym_bc_pairs(rng, 2, 2), 1 angle-advantage pair),
+      4 pairs Stage A.
+    Reports opponent speed-loss during hard turns (dv), opponent CAS min/mean and self-crash,
+    and per-group classical upper bounds U_mil (tail_tracking_ratio + multi-eps adv_win).
+    """
+    from envs.JSBSim.envs.singlecombat_adv_env import sample_asym_bc_pairs
+
+    thr = float(opts.max_throttle) if opts.max_throttle is not None else 0.72
+    env.set_opponent("pursue", max_throttle=thr)
+    rng = np.random.default_rng(opts.seed_base)
+    specs = []
+    specs += [{"group": "bc_equal", "stage": "B", "dh_m": 0.0, "angle_side": 0} for _ in range(2)]
+    specs += [{"group": "bc_equal", "stage": "C", "dh_m": 0.0, "angle_side": 0} for _ in range(2)]
+    for sp in sample_asym_bc_pairs(rng, 2, 2):
+        specs.append({"group": "bc_asym", "stage": sp["stage"], "dh_m": sp["dh_m"], "angle_side": sp["angle_side"]})
+    specs += [{"group": "stage_a", "stage": "A", "dh_m": 0.0, "angle_side": 0} for _ in range(4)]
+
+    episodes = []
+    for i, sp in enumerate(specs):
+        seed = opts.seed_base + i
+        rot = float(rng.uniform(0.0, 360.0))
+        for direction, swap in (("default", False), ("swapped", True)):
+            rows, info, done = step_probe(env, ctrl, seed, sp["stage"], swap, rot, trace=opts.trace,
+                                          dh_m=sp["dh_m"], angle_side=sp["angle_side"])
+            ep = summarize_episode(rows, info, EPS_LIST)
+            eff_dh = -sp["dh_m"] if swap else sp["dh_m"]
+            eff_ang = -sp["angle_side"] if swap else sp["angle_side"]
+            ep.update({"pair_idx": i, "group": sp["group"], "stage": sp["stage"], "seed": seed,
+                       "direction": direction, "swap": swap, "rot_deg": rot,
+                       "dh_cfg_m": float(sp["dh_m"]), "dh_m": float(eff_dh),
+                       "angle_cfg": int(sp["angle_side"]), "angle_side": int(eff_ang), "done": done})
+            episodes.append(ep)
+            print("[mil %s %s %s seed=%d dh=%+.0f ang=%+d] tail=%.3f advwin200=%d "
+                  "TA min/med/mean=%.0f/%.0f/%.0f TA<60=%.3f AO<30=%.3f "
+                  "oppVc min/mean=%.0f/%.0f oppdV=%.0f oppCrash=%s egoCrash=%s minV=%.0f d_min=%.0f"
+                  % (sp["group"], sp["stage"], direction, seed, eff_dh, eff_ang, ep["tail_tracking_ratio"],
+                     ep["advantage_win"]["200"], ep["ta_min_deg"], ep["ta_median"], ep["ta_mean_deg"],
+                     ep["frac_ta_lt_60"], ep["frac_ao_lt_30"], ep["opp_vc_min"], ep["opp_vc_mean"],
+                     ep["opp_dv_max_mps"], ep["enemy_crashed"], ep["ego_crashed"], ep["min_airspeed_mps"],
+                     ep["dist_min_m"]), flush=True)
+
+    def _agg(eps):
+        if not eps:
+            return {"n_episodes": 0}
+        out = {"n_episodes": len(eps)}
+        for k in ("tail_tracking_ratio", "frac_ta_lt_60", "frac_ta_lt_90", "frac_ao_lt_30",
+                  "ta_median", "ta_mean_deg", "ta_min_deg", "delta_s_geom",
+                  "opp_vc_min", "opp_vc_mean", "opp_dv_max_mps", "opp_dv_from_start_mps",
+                  "opp_nz_mean", "opp_nz_p95", "opp_nz_max", "min_airspeed_mps",
+                  "ego_nz_mean", "ego_nz_max", "dist_min_m", "dist_mean_m"):
+            v = [float(e[k]) for e in eps]
+            out[k] = {"mean": float(np.mean(v)), "min": float(np.min(v)), "max": float(np.max(v))}
+        for q in ("100", "200", "395.84"):
+            out["advantage_win_rate_eps" + q] = float(np.mean([e["advantage_win"][q] for e in eps]))
+        out["ego_crash_rate"] = float(np.mean([e["ego_crashed"] for e in eps]))
+        out["low_altitude_crash_rate"] = float(np.mean([e["crash_reason"] == "LowAltitude" for e in eps]))
+        out["opp_self_crash_rate"] = float(np.mean([e["enemy_crashed"] for e in eps]))
+        return out
+
+    groups = {g: [e for e in episodes if e["group"] == g] for g in ("bc_equal", "bc_asym", "stage_a")}
+    groups["overall"] = episodes
+    aggs = {g: _agg(v) for g, v in groups.items()}
+    u_mil = {g: float(np.mean([e["tail_tracking_ratio"] for e in v])) for g, v in groups.items()}
+    opp = episodes
+    result = {
+        "meta": {
+            "mode": "mil_pursue", "scenario": SCENARIO, "opponent": "pursue",
+            "max_throttle": thr, "pursue_max_throttle_idx": int(np.floor((thr - 0.4) * 58.0)),
+            "n_pairs": len(specs), "episodes_total": len(episodes), "seed_base": opts.seed_base,
+            "distribution": "4 pairs equal BC (2B+2C) + 4 pairs asym BC (2B+2C, 10% angle adv) "
+                            "+ 4 pairs Stage A; mirrored default/swapped",
+            "controller": "scripted CornerLagPursuit (default geometric law)",
+        },
+        "u_mil": u_mil,
+        "groups": aggs,
+        "opponent_stats": {
+            "self_crash_rate": float(np.mean([e["enemy_crashed"] for e in opp])),
+            "vc_min_min": float(min(e["opp_vc_min"] for e in opp)),
+            "vc_min_mean": float(np.mean([e["opp_vc_min"] for e in opp])),
+            "vc_mean_mean": float(np.mean([e["opp_vc_mean"] for e in opp])),
+            "dv_max_mean": float(np.mean([e["opp_dv_max_mps"] for e in opp])),
+            "dv_max_max": float(max(e["opp_dv_max_mps"] for e in opp)),
+            "dv_from_start_mean": float(np.mean([e["opp_dv_from_start_mps"] for e in opp])),
+            "nz_mean": float(np.mean([e["opp_nz_mean"] for e in opp])),
+            "nz_p95_mean": float(np.mean([e["opp_nz_p95"] for e in opp])),
+            "nz_max_max": float(max(e["opp_nz_max"] for e in opp)),
+        },
+        "episodes": episodes,
+    }
+    opts.out.parent.mkdir(parents=True, exist_ok=True)
+    opts.out.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    print("\n=== MIL-PURSUE (max_throttle=%.2f, idx<=%d) ===" % (thr, result["meta"]["pursue_max_throttle_idx"]))
+    for g in ("bc_equal", "bc_asym", "stage_a", "overall"):
+        a = aggs[g]
+        print("%-8s n=%2d | U_mil(tail)=%.4f | advwin 100/200/395=%.3f/%.3f/%.3f | "
+              "TA<60=%.3f AO<30=%.3f | oppVc min/mean=%.0f/%.0f oppdV(max/mean)=%.0f/%.0f oppCrash=%.2f | egoCrash=%.2f"
+              % (g, a["n_episodes"], u_mil[g], a["advantage_win_rate_eps100"], a["advantage_win_rate_eps200"],
+                 a["advantage_win_rate_eps395.84"], a["frac_ta_lt_60"]["mean"], a["frac_ao_lt_30"]["mean"],
+                 a["opp_vc_min"]["min"], a["opp_vc_mean"]["mean"], a["opp_dv_max_mps"]["max"],
+                 a["opp_dv_max_mps"]["mean"], a["opp_self_crash_rate"], a["ego_crash_rate"]))
+    print("opponent_stats:", json.dumps(result["opponent_stats"]))
+    print("saved ->", opts.out)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--calib", action="store_true")
     ap.add_argument("--calib-nz", action="store_true")
     ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--mil", action="store_true",
+                    help="v2.8 route B: Mil-Pursue feasibility suite (24 ep = equal BC 8 + asym BC 8 + Stage A 8)")
+    ap.add_argument("--max-throttle", type=float, default=None,
+                    help="override pursue_max_throttle for the built-in pursuer (0.72 Mil / 0.90 legacy AB)")
     ap.add_argument("--asym", action="store_true",
                     help="v2.8 energy-asymmetric B/C distribution (24 episodes = 12 pairs, 10% angle-advantage openings)")
     ap.add_argument("--gentle", action="store_true",
@@ -461,10 +576,14 @@ def main():
     env = SingleCombatAdvEnv(SCENARIO)
     if opts.opponent != "pursue":
         # runtime-only swap of the built-in opponent; config files untouched
-        env.task.baseline_agent = env.task.load_agent(opts.opponent)
+        env.set_opponent(opts.opponent)
+    elif opts.max_throttle is not None:
+        env.set_opponent("pursue", max_throttle=opts.max_throttle)
     if opts.out is None:
         probe_dir = ROOT / "scripts/results/p2_adv"
-        if opts.asym:
+        if opts.mil:
+            opts.out = probe_dir / "probe_day8_mil_pursue.json"
+        elif opts.asym:
             opts.out = probe_dir / "probe_day8_asym_pursue.json"
         else:
             opts.out = probe_dir / (
@@ -486,6 +605,10 @@ def main():
             rows, info, done = step_probe(env, ctrl, int(sd), stg, bool(int(sw)), 33.0, trace=True)
             ep = summarize_episode(rows, info, EPS_LIST)
             print(json.dumps(ep, indent=2))
+            return
+
+        if opts.mil:
+            run_mil(env, ctrl, opts)
             return
 
         if opts.asym:

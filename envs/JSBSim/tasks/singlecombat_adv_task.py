@@ -44,6 +44,9 @@ class SingleCombatAdvTask(SingleCombatTask):
         self._ep_steps = 0
         self._episode_terminated = False
         self._min_vc_mps: Dict[str, float] = {}
+        self._low_cas_streak: Dict[str, int] = {}
+        self._low_cas_max_streak: Dict[str, int] = {}
+        self._low_cas_steps: Dict[str, int] = {}
         self._cone_steps: Dict[str, int] = {}
         self._track_steps: Dict[str, int] = {}
         self._cum_s_geom: Dict[str, float] = {}
@@ -53,6 +56,9 @@ class SingleCombatAdvTask(SingleCombatTask):
         for uid, sim in env.agents.items():
             vc_mps = float(sim.get_property_value(c.velocities_vc_fps)) * 0.3048
             self._min_vc_mps[uid] = vc_mps
+            self._low_cas_streak[uid] = 0
+            self._low_cas_max_streak[uid] = 0
+            self._low_cas_steps[uid] = 0
             self._cone_steps[uid] = 0
             self._track_steps[uid] = 0
             self._cum_s_geom[uid] = 0.0
@@ -94,6 +100,14 @@ class SingleCombatAdvTask(SingleCombatTask):
         for uid, sim in env.agents.items():
             vc_mps = float(sim.get_property_value(c.velocities_vc_fps)) * 0.3048
             self._min_vc_mps[uid] = min(self._min_vc_mps[uid], vc_mps)
+            # v2.8 route B stall metric: sustained calibrated-airspeed floor (<110 m/s)
+            if vc_mps < 110.0:
+                self._low_cas_streak[uid] += 1
+                self._low_cas_steps[uid] += 1
+                if self._low_cas_streak[uid] > self._low_cas_max_streak[uid]:
+                    self._low_cas_max_streak[uid] = self._low_cas_streak[uid]
+            else:
+                self._low_cas_streak[uid] = 0
 
     def get_reward(self, env, agent_id, info={}):
         reward, info = super().get_reward(env, agent_id, info)
@@ -187,6 +201,8 @@ class SingleCombatAdvTask(SingleCombatTask):
             info["crash_reason"] = ego_reason if ego_crashed else "none"
             info["done_reason"] = done_reason
             info["min_airspeed_mps"] = float(self._min_vc_mps[self.ego_id])
+            info["low_cas_max_streak"] = int(self._low_cas_max_streak[self.ego_id])
+            info["low_cas_steps"] = int(self._low_cas_steps[self.ego_id])
             info["wez_ratio"] = wez_ratio
             info["tail_tracking_ratio"] = tail_ratio
             info["mean_ata_deg"] = float(self._ata_sum[self.ego_id]) / float(steps)

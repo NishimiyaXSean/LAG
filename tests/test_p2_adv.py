@@ -450,6 +450,42 @@ class TestP2AdvGeometryAndReward(unittest.TestCase):
             env.close()
 
 
+    def test_routeB_mil_pursue_throttle_cap(self):
+        from envs.JSBSim.tasks.singlecombat_task import PursueAgent
+
+        cfg = parse_config("1v1/NoWeapon/vsBaseline_p2_adv")
+        self.assertAlmostEqual(float(cfg.pursue_max_throttle), 0.72, places=12)
+
+        mil = PursueAgent(max_throttle=0.72)
+        self.assertEqual(mil.max_throttle_idx, 18)
+        out29 = mil.normalize_action(np.array([20, 20, 20, 29]))
+        out18 = mil.normalize_action(np.array([20, 20, 20, 18]))
+        self.assertAlmostEqual(float(out29[3]), 18.0 / 58.0 + 0.4, places=12)
+        self.assertAlmostEqual(float(out29[3]), float(out18[3]), places=12)
+        self.assertLessEqual(float(out29[3]), 0.72)
+
+        ab = PursueAgent(max_throttle=0.90)
+        self.assertEqual(ab.max_throttle_idx, 29)
+        self.assertAlmostEqual(float(ab.normalize_action(np.array([20, 20, 20, 29]))[3]), 0.9, places=12)
+
+    def test_v28_sustained_stall_and_steady_drawdown(self):
+        from scripts.train_p2_adv import is_stall_episode, steady_max_adjacent_drawdown
+
+        # sustained-stall: min CAS < 95 m/s OR CAS < 110 m/s for >= 25 consecutive steps (5.0 s)
+        self.assertTrue(is_stall_episode({"min_airspeed_mps": 94.9, "low_cas_max_streak": 0}))
+        self.assertTrue(is_stall_episode({"min_airspeed_mps": 100.0, "low_cas_max_streak": 25}))
+        self.assertFalse(is_stall_episode({"min_airspeed_mps": 100.0, "low_cas_max_streak": 24}))
+        self.assertFalse(is_stall_episode({"min_airspeed_mps": 120.0, "low_cas_max_streak": 0}))
+
+        # steady-state drawdown window starts strictly after the last rollback step
+        h = [0.0, 50.0, -20.0, 40.0, 35.0, 30.0]
+        st = [10, 20, 30, 40, 50, 60]
+        self.assertAlmostEqual(steady_max_adjacent_drawdown(h, st, []), 70.0, places=12)
+        self.assertAlmostEqual(steady_max_adjacent_drawdown(h, st, [30]), 5.0, places=12)
+        self.assertAlmostEqual(steady_max_adjacent_drawdown(h, st, [30, 50]), 0.0, places=12)
+        self.assertEqual(steady_max_adjacent_drawdown([], [], []), 0.0)
+
+
 def _v28_stub_env(ego_alt, ego_v, enm_alt, enm_v, dist_m):
     """2-agent reward stub: enemy placed dist_m north of ego, both heading north."""
 

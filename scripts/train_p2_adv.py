@@ -55,6 +55,40 @@ def save_gate_thresholds(values: Dict[str, float], path=None) -> Path:
     return p
 
 
+
+# ---------------------------------------------------------------- v2.8 route B metric definitions
+STALL_MIN_CAS_MPS = 95.0          # any dip below this is a stall regardless of duration
+STALL_LOW_CAS_MPS = 110.0         # low-speed band ...
+STALL_MIN_STREAK_STEPS = 25       # ... counts as a stall only if sustained >= 25 steps (5.0 s at 0.2 s/step)
+
+
+def is_stall_episode(rec: dict) -> bool:
+    """Sustained-stall definition (v2.8 route B).
+
+    An episode is a stall if its minimum calibrated airspeed drops below 95 m/s, OR it
+    stays below 110 m/s for >= 5.0 s continuously (25 steps). A brief corner-speed
+    transient below 110 m/s is a legitimate high-g manoeuvre, not a stall.
+    """
+    if float(rec.get("min_airspeed_mps", 1e9)) < STALL_MIN_CAS_MPS:
+        return True
+    return int(rec.get("low_cas_max_streak", 0)) >= STALL_MIN_STREAK_STEPS
+
+
+def steady_max_adjacent_drawdown(history, history_steps=None, rollback_steps=None) -> float:
+    """Max adjacent eval drawdown inside the steady-state window after the last rollback.
+
+    Rollback recovery points (steps recorded when the guard restores best.pt) are
+    excluded so a guard-restored collapse is not charged as a steady-state violation.
+    With no rollback the window is the whole evaluation history (legacy behaviour).
+    """
+    if not history:
+        return 0.0
+    steps = list(history_steps) if history_steps is not None else list(range(len(history)))
+    last_rb = max(rollback_steps) if rollback_steps else None
+    idx = [i for i, st in enumerate(steps) if last_rb is None or int(st) > int(last_rb)]
+    drops = [float(history[idx[k - 1]] - history[idx[k]]) for k in range(1, len(idx))]
+    return float(max([0.0] + drops))
+
 class AdvVecEnv(SubprocVecEnv):
     """SubprocVecEnv extension supporting deterministic paired reset & curriculum progress."""
 
@@ -93,6 +127,8 @@ class AdvCombatRunner(JSBSimRunner):
         self.updates = 0
         self.rolled_back = 0
         self.history: List[float] = []
+        self.history_steps: List[int] = []
+        self.rollback_steps: List[int] = []
         self.best = -float("inf")
         self.best_crash_rate = None
         self.best_path = self.run_dir / "best.pt"
@@ -284,6 +320,8 @@ class AdvCombatRunner(JSBSimRunner):
                             "enemy_crashed": int(bool(inf.get("enemy_crashed", False))),
                             "crash_reason": str(inf.get("crash_reason", "none")),
                             "min_airspeed_mps": float(inf.get("min_airspeed_mps", float("nan"))),
+                            "low_cas_max_streak": int(inf.get("low_cas_max_streak", 0)),
+                            "low_cas_steps": int(inf.get("low_cas_steps", 0)),
                             "tail_tracking_ratio": float(inf.get("tail_tracking_ratio", 0.0)),
                             "delta_s_geom": float(inf.get("delta_s_geom", 0.0)),
                             "advantage_win": int(inf.get("advantage_win", 0)),
@@ -321,6 +359,7 @@ class AdvCombatRunner(JSBSimRunner):
         reward_diff = abs(float(np.mean([r["reward"] for r in default_r]) - np.mean([r["reward"] for r in swapped_r])))
 
         self.history.append(float(paired_reward))
+        self.history_steps.append(int(total_num_steps))
         if paired_reward > self.best:
             self.best = float(paired_reward)
             self.best_crash_rate = float(paired_crash)
@@ -332,6 +371,7 @@ class AdvCombatRunner(JSBSimRunner):
             self.policy.critic.load_state_dict(saved["critic"])
             self.policy.optimizer.load_state_dict(saved["optimizer"])
             self.rolled_back += 1
+            self.rollback_steps.append(int(total_num_steps))
             self.set_rates(max(0, self.updates - 1))
             self.buffer.rnn_states_actor[0].fill(0)
             self.buffer.rnn_states_critic[0].fill(0)
@@ -417,6 +457,8 @@ class AdvCombatRunner(JSBSimRunner):
             dir_diff = abs(float(np.mean([r["reward"] for r in defs]) - np.mean([r["reward"] for r in swp])))
         lo_alt = float(np.mean([r["crash_reason"] == "LowAltitude" for r in recs]))
         min_cas = np.array([r["min_airspeed_mps"] for r in recs], dtype=np.float64)
+        low_streak = np.array([int(r.get("low_cas_max_streak", 0)) for r in recs], dtype=np.float64)
+        stall_mask = np.array([is_stall_episode(r) for r in recs], dtype=bool)
         return {
             "n_episodes": len(recs),
             "low_altitude_crash_rate": lo_alt,
@@ -427,9 +469,13 @@ class AdvCombatRunner(JSBSimRunner):
             "advantage_win_rate_eps200": float(np.mean([cls._win(r, 200.0) for r in recs])),
             "advantage_win_rate_eps100": float(np.mean([cls._win(r, 100.0) for r in recs])),
             "direction_reward_diff": dir_diff,
-            "stall_episodes": int(np.sum(min_cas < 110.0)),
-            "envelope_violation_lt_110mps": int(np.sum(min_cas < 110.0)),
+            "stall_episodes": int(np.sum(stall_mask)),
+            "stall_min_cas_lt_95mps": int(np.sum(min_cas < STALL_MIN_CAS_MPS)),
+            "stall_sustained_lt_110mps_ge_5s": int(np.sum(low_streak >= STALL_MIN_STREAK_STEPS)),
+            "transient_low_speed_lt_110mps": int(np.sum(min_cas < STALL_LOW_CAS_MPS)),
+            "envelope_violation_lt_110mps": int(np.sum(min_cas < STALL_LOW_CAS_MPS)),
             "deep_stall_lt_100mps": int(np.sum(min_cas < 100.0)),
+            "mean_low_cas_max_streak_steps": float(np.mean(low_streak)),
             "mean_min_airspeed_mps": float(np.mean(min_cas)),
             "delta_s_geom_mean": float(np.mean([r["delta_s_geom"] for r in recs])),
             "mean_init_dh_m": float(np.mean([r.get("dh_m", 0.0) for r in recs])),
@@ -472,9 +518,8 @@ class AdvCombatRunner(JSBSimRunner):
         m_a = self._subset_metrics(rec_a)
         m_bc_legacy = self._subset_metrics(rec_equal + rec_asym)
 
-        max_drawdown = 0.0
-        for i in range(1, len(self.history)):
-            max_drawdown = max(max_drawdown, self.history[i - 1] - self.history[i])
+        last_rb = max(self.rollback_steps) if self.rollback_steps else None
+        max_drawdown = steady_max_adjacent_drawdown(self.history, self.history_steps, self.rollback_steps)
         th = load_gate_thresholds()
 
         if gate_mode == "v28":
@@ -530,6 +575,13 @@ class AdvCombatRunner(JSBSimRunner):
             "bc_asym_episodes": len(rec_asym),
             "stage_a_episodes": len(rec_a),
             "thresholds": th if gate_mode == "v28" else {},
+            "drawdown_window": {
+                "last_rollback_step": last_rb,
+                "n_rollbacks": len(self.rollback_steps),
+                "window_evals": sum(1 for st in self.history_steps
+                                     if last_rb is None or int(st) > int(last_rb)),
+                "max_adjacent_drawdown": max_drawdown,
+            },
             "metrics_bc": metrics_bc,
             "metrics_bc_asym": m_asym,
             "metrics_bc_equal": m_equal,

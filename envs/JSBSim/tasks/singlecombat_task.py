@@ -187,9 +187,10 @@ class SingleCombatTask(BaseTask):
             self._agent_die_flag[agent_id] = not env.agents[agent_id].is_alive
             return super().get_reward(env, agent_id, info=info)
 
-    def load_agent(self, name):
+    def load_agent(self, name, max_throttle=None):
         if name == 'pursue':
-            return PursueAgent()
+            mt = float(getattr(self.config, 'pursue_max_throttle', 0.9)) if max_throttle is None else float(max_throttle)
+            return PursueAgent(max_throttle=mt)
         elif name == 'maneuver':
             return ManeuverAgent(maneuver='n')
         elif name == 'dodge':
@@ -268,7 +269,10 @@ class StraightFlyAgent:
 
 
 class BaselineAgent:
-    def __init__(self) -> None:
+    def __init__(self, max_throttle: float = 0.9) -> None:
+        self.max_throttle = float(np.clip(max_throttle, 0.4, 0.9))
+        # discrete throttle head has 30 bins 0..29 -> [0.4, 0.9]; 0.72 -> max index 18
+        self.max_throttle_idx = int(np.clip(int(np.floor((self.max_throttle - 0.4) * 58.0)), 0, 29))
         self.model_path = get_root_dir() + '/model/baseline_model.pt'
         self.actor = BaselineActor()
         self.actor.load_state_dict(torch.load(self.model_path, map_location=torch.device('cpu'), weights_only=True))
@@ -292,7 +296,10 @@ class BaselineAgent:
         norm_act[0] = action[0] / 20 - 1.   # 0~40 => -1~1
         norm_act[1] = action[1] / 20 - 1.   # 0~40 => -1~1
         norm_act[2] = action[2] / 20 - 1.   # 0~40 => -1~1
-        norm_act[3] = action[3] / 58 + 0.4  # 0~29 => 0.4~0.9
+        # v2.8 route B: cap the throttle head at max_throttle_idx (0.72 -> idx 18 -> 0.7103)
+        # and hard-limit the continuous command with min(throttle, max_throttle).
+        thr_idx = min(int(action[3]), self.max_throttle_idx)
+        norm_act[3] = min(thr_idx / 58 + 0.4, self.max_throttle)
         return norm_act
 
     def reset(self):
@@ -328,8 +335,8 @@ class BaselineAgent:
 
 
 class PursueAgent(BaselineAgent):
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, max_throttle: float = 0.9) -> None:
+        super().__init__(max_throttle=max_throttle)
 
     def set_delta_value(self, sim: AircraftSimulator):
         # NOTE: only adapt for 1v1

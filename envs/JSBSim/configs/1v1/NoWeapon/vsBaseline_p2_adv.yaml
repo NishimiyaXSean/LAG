@@ -25,6 +25,9 @@ acceleration_limit_z: 10.0
 # aircraft config
 use_baseline: true
 baseline_type: pursue
+# route B: military-power cap on the built-in pursuer (0.72 -> discrete idx 18 = 0.7103;
+# set 0.90 to restore the legacy afterburner AB-Pursue for cross-version audits)
+pursue_max_throttle: 0.72
 aircraft_configs:
   A0100:
     color: Red
